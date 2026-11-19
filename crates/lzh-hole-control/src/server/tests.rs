@@ -101,6 +101,96 @@ async fn existing_file_is_never_removed() {
     assert_eq!(std::fs::read(&config.socket_path).unwrap(), b"not a socket");
 }
 
+fn private_parent(config: &ControlConfig) {
+    let parent = config.socket_path.parent().unwrap();
+    std::fs::create_dir(parent).unwrap();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_socket_is_replaced_only_on_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = runtime_config(temp.path());
+    private_parent(&config);
+    // What an unclean exit leaves behind: the inode, but no listener.
+    drop(std::os::unix::net::UnixListener::bind(&config.socket_path).unwrap());
+    assert!(
+        std::fs::symlink_metadata(&config.socket_path)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+
+    let (command_tx, _command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+    assert!(matches!(
+        ControlServer::bind(&config, command_tx.clone()),
+        Err(ControlError::AlreadyExists(_))
+    ));
+    let (server, replaced) = ControlServer::bind_replacing_stale(&config, command_tx).unwrap();
+    assert!(replaced);
+    let metadata = std::fs::symlink_metadata(&config.socket_path).unwrap();
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    drop(server);
+    assert!(!config.socket_path.exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_live_listener_is_never_replaced() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = runtime_config(temp.path());
+    private_parent(&config);
+    let live = std::os::unix::net::UnixListener::bind(&config.socket_path).unwrap();
+    let inode = std::fs::symlink_metadata(&config.socket_path)
+        .unwrap()
+        .ino();
+
+    let (command_tx, _command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+    assert!(matches!(
+        ControlServer::bind_replacing_stale(&config, command_tx),
+        Err(ControlError::InUse(_))
+    ));
+    assert_eq!(
+        std::fs::symlink_metadata(&config.socket_path)
+            .unwrap()
+            .ino(),
+        inode
+    );
+    drop(live);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_socket_paths_are_never_replaced() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = runtime_config(temp.path());
+    private_parent(&config);
+    let (command_tx, _command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+
+    std::fs::write(&config.socket_path, b"not a socket").unwrap();
+    assert!(matches!(
+        ControlServer::bind_replacing_stale(&config, command_tx.clone()),
+        Err(ControlError::AlreadyExists(_))
+    ));
+    assert_eq!(std::fs::read(&config.socket_path).unwrap(), b"not a socket");
+    std::fs::remove_file(&config.socket_path).unwrap();
+
+    // A symlink to a stale socket is refused too; its target is untouched.
+    let target = temp.path().join("elsewhere.sock");
+    drop(std::os::unix::net::UnixListener::bind(&target).unwrap());
+    std::os::unix::fs::symlink(&target, &config.socket_path).unwrap();
+    assert!(matches!(
+        ControlServer::bind_replacing_stale(&config, command_tx),
+        Err(ControlError::AlreadyExists(_))
+    ));
+    assert!(
+        std::fs::symlink_metadata(&config.socket_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(target.exists());
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn doctor_round_trip_and_clean_shutdown_release_resources() {
     let temp = tempfile::tempdir().unwrap();

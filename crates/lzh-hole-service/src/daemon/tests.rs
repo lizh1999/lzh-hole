@@ -339,6 +339,72 @@ async fn offline_control_roundtrip() {
     assert!(!socket_path.exists());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_control_socket_from_an_unclean_exit_does_not_block_startup() {
+    tokio::task::LocalSet::new()
+        .run_until(stale_control_socket_roundtrip())
+        .await;
+}
+
+async fn stale_control_socket_roundtrip() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = StateDir::open(&temp.path().join("state")).unwrap();
+    state.store_seed(&SELF_SEED).unwrap();
+    state
+        .finalise(&relationship(), &Secret32::from_bytes(PSK))
+        .unwrap();
+    let socket_path = temp.path().join("control").join("control.sock");
+    let parent = socket_path.parent().unwrap();
+    std::fs::create_dir(parent).unwrap();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // What SIGKILL leaves behind: the socket inode with nobody listening.
+    drop(std::os::unix::net::UnixListener::bind(&socket_path).unwrap());
+    assert!(
+        std::fs::symlink_metadata(&socket_path)
+            .unwrap()
+            .file_type()
+            .is_socket()
+    );
+    let _ = crate::log::take_captured();
+
+    let config = service_config(state.path().to_path_buf(), socket_path.clone(), None);
+    let resolved = config.resolve(vec![relationship()]).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::task::spawn_local(run_async(
+        resolved,
+        false,
+        RuntimeComponents::offline_for_test(),
+        shutdown_rx,
+    ));
+    let mut report = None;
+    for _ in 0..100 {
+        if let Ok(ControlResponse::Doctor { report: served }) =
+            lzh_hole_control::doctor(&socket_path).await
+        {
+            report = Some(served);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let report = report.expect("the daemon never served doctor over a reclaimed socket");
+    assert_eq!(report.daemon.state, DaemonState::Running);
+    assert!(
+        crate::log::take_captured()
+            .iter()
+            .any(|line| line.contains("control: removed a stale socket"))
+    );
+
+    shutdown_tx.send(true).unwrap();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!socket_path.exists());
+}
+
 #[test]
 fn automatic_interface_rotation_reaches_a_third_candidate_and_respects_binding() {
     let interfaces = vec![

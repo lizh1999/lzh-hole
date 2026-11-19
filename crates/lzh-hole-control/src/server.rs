@@ -203,12 +203,60 @@ pub struct ControlServer {
     commands: mpsc::Sender<ServiceCommand>,
 }
 
+/// Whether an existing control path is a socket nobody listens on any more.
+///
+/// It must be a real Unix socket (never a symlink or any other file type)
+/// owned by `owner_uid`, and a connection attempt must be refused outright.
+/// A live listener, any other connect error, or any other file is not stale.
+fn stale_socket(path: &Path, owner_uid: u32) -> Result<bool, ControlError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io(path, error)),
+    };
+    if !metadata.file_type().is_socket() || metadata.uid() != owner_uid {
+        return Ok(false);
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(ControlError::InUse(path.to_path_buf())),
+        Err(error) => Ok(error.kind() == std::io::ErrorKind::ConnectionRefused),
+    }
+}
+
 impl ControlServer {
     /// Bind without deleting any pre-existing path.
     pub fn bind(
         config: &ControlConfig,
         commands: mpsc::Sender<ServiceCommand>,
     ) -> Result<Self, ControlError> {
+        Self::bind_inner(config, commands, false).map(|(server, _)| server)
+    }
+
+    /// Bind, first removing a stale socket an earlier instance left behind.
+    ///
+    /// An unclean exit (SIGKILL, crash, power loss with a persistent run
+    /// directory) leaves the socket inode in place, and refusing it would
+    /// keep a launchd service failing on every restart. Only a path that is a
+    /// real Unix socket owned by the expected uid, on which a connection is
+    /// refused because nobody listens, is removed; anything else is still
+    /// [`ControlError::AlreadyExists`], and a live listener is
+    /// [`ControlError::InUse`].
+    ///
+    /// The caller MUST hold the service's single-writer lock, so that no other
+    /// instance can be between binding its own socket and listening on it.
+    /// Returns whether a stale socket was removed.
+    pub fn bind_replacing_stale(
+        config: &ControlConfig,
+        commands: mpsc::Sender<ServiceCommand>,
+    ) -> Result<(Self, bool), ControlError> {
+        Self::bind_inner(config, commands, true)
+    }
+
+    fn bind_inner(
+        config: &ControlConfig,
+        commands: mpsc::Sender<ServiceCommand>,
+        replace_stale: bool,
+    ) -> Result<(Self, bool), ControlError> {
         let euid = effective_uid();
         if euid != 0 && config.management_uid != euid {
             return Err(ControlError::Invalid(format!(
@@ -226,6 +274,11 @@ impl ControlServer {
             .parent()
             .ok_or_else(|| ControlError::Invalid("control socket has no parent".to_owned()))?;
         ensure_control_directory(parent, owner_uid)?;
+        let mut replaced = false;
+        if replace_stale && stale_socket(path, owner_uid)? {
+            std::fs::remove_file(path).map_err(|error| io(path, error))?;
+            replaced = true;
+        }
         if std::fs::symlink_metadata(path).is_ok() {
             return Err(ControlError::AlreadyExists(path.clone()));
         }
@@ -247,12 +300,15 @@ impl ControlServer {
                 path.display()
             )));
         }
-        Ok(Self {
-            listener,
-            socket,
-            management_uid: config.management_uid,
-            commands,
-        })
+        Ok((
+            Self {
+                listener,
+                socket,
+                management_uid: config.management_uid,
+                commands,
+            },
+            replaced,
+        ))
     }
 
     /// Serve until `shutdown` becomes true or its sender is dropped.

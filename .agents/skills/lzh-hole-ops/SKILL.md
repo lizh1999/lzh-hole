@@ -115,6 +115,7 @@ plist 参数固定为 `daemon --config /etc/lzh-hole/config.toml --allow-tun`，
 - `netstat -rn -f inet` 中不再有对端 VIP 的 `/32` 路由。
 
 超时未清理时先确认进程确已退出、路径确属本程序，再报告用户决定，不盲删。
+daemon 被 SIGKILL 或崩溃后会留下 `control.sock`；新实例持锁后若确认该 socket 属管理 UID 且无人监听，会自动删除重建并记日志，无需人工处理。仍有进程监听、非 socket 或属主不符时照旧拒绝启动。实测 SIGKILL 后内核随 utun 销毁一并清除了对端 `/32`。
 daemon 启动时会在持有单 writer 锁后自动删除**本节点旧实例**遗留的对端 `/32`（网关为本机 VIP、位于非当前 utun 的那些），并在运行日志中逐条记录；网关或接口不属于本程序的同名路由仍按冲突处理、启动失败，需人工确认。
 
 ### 运行日志

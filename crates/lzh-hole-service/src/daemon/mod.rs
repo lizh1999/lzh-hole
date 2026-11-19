@@ -231,8 +231,17 @@ async fn run_async(
         resolved.config.control_socket.clone(),
         resolved.config.management_uid,
     )?;
-    let control = ControlServer::bind(&control_config, command_tx)?;
+    // The single-writer lock is taken inside `Daemon::new`. Binding only
+    // afterwards is what makes a socket nobody listens on provably stale: no
+    // other instance of this node can be between binding and listening.
     let mut daemon = Daemon::new(resolved, allow_tun, components, snapshots)?;
+    let (control, replaced) = ControlServer::bind_replacing_stale(&control_config, command_tx)?;
+    if replaced {
+        log::warning!(
+            "control: removed a stale socket left by an earlier instance: {}",
+            control_config.socket_path.display()
+        );
+    }
 
     // One actor for one host, serving every relationship's topic. Serving eight
     // relationships with eight actors would multiply the per-host operation

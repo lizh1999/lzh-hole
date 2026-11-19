@@ -14,9 +14,13 @@ pub enum ControlError {
         /// Failed property.
         detail: String,
     },
-    /// An existing path is never automatically unlinked.
+    /// An existing path that is not provably a stale socket of ours is never
+    /// unlinked.
     #[error("control socket {0}: path already exists; refusing to remove or replace it")]
     AlreadyExists(PathBuf),
+    /// Another process is still accepting connections on the socket.
+    #[error("control socket {0}: another process is listening on it; refusing to replace it")]
+    InUse(PathBuf),
     /// Socket/filesystem I/O failure.
     #[error("control socket {path}: {source}")]
     Io {
