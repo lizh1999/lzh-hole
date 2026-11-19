@@ -4,6 +4,7 @@
 
 mod config;
 mod daemon;
+mod log;
 mod preflight;
 
 pub use preflight::{InstallPreflight, install_preflight};

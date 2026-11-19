@@ -33,6 +33,7 @@ use lzh_hole_net::interface::{
 };
 use lzh_hole_net::mdns::{MdnsClient, MdnsEvent, OperationId};
 use lzh_hole_net::overlay::OverlayRoutes;
+use lzh_hole_net::route::RouteError;
 use lzh_hole_net::socket::RecvMeta;
 use lzh_hole_net::tun::{TunConfig, Tunnel, TunnelError};
 use lzh_hole_protocol::engine::{CandidatePolicy, EngineBuildError, EngineConfig};
@@ -47,6 +48,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, interval_at, timeout};
 
 use crate::config::{ConfigError, ResolvedConfig, ServiceConfig};
+use crate::log;
 use lzh_hole_control::{
     ByteCounters, COMMAND_CHANNEL_CAPACITY, ComponentState, ComponentStatus, ControlConfig,
     ControlError, ControlResponse, ControlServer, DaemonState, DropCounters, PunchStatus,
@@ -58,6 +60,7 @@ const ENGINE_TICK: Duration = Duration::from_millis(250);
 mod candidates;
 mod dataplane;
 mod discovery;
+mod journal;
 mod lifecycle;
 mod peer;
 mod punch;
@@ -66,6 +69,7 @@ mod transport;
 
 use candidates::{CandidateRegistry, CandidateTransport};
 use discovery::{MdnsOperation, publication_endpoints};
+use journal::LogMemory;
 use peer::{PeerNtfy, PeerRuntime};
 use punch::{PunchAttempt, PunchDatagram, PunchPeerState, PunchSockets, TokenBucket};
 use status::component;
@@ -76,6 +80,11 @@ const RECOVERY_RETRY: Duration = Duration::from_secs(5);
 const INTERFACE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_OWN_MAPPINGS: usize = 8;
 const NTFY_CHANNEL_CAPACITY: usize = 16;
+/// Attempts at creating utun and its peer routes before startup fails. A
+/// boot-time race (the kernel briefly refusing a fresh route) clears within
+/// seconds; exiting instead costs launchd's 30 second throttle per attempt.
+const OVERLAY_ATTEMPTS: u32 = 4;
+const OVERLAY_FIRST_RETRY: Duration = Duration::from_secs(1);
 
 /// Daemon setup or runtime failure. Network errors are normally handled inside
 /// the event loop and reported in status rather than terminating the process.
@@ -130,7 +139,22 @@ pub enum DaemonError {
 /// Run the resident service to shutdown. This function itself never grants
 /// privileges; `allow_tun` is the explicit operator opt-in for privileged utun.
 pub fn run(config_path: PathBuf, allow_tun: bool) -> Result<ExitCode, DaemonError> {
-    let resolved = ServiceConfig::load_resolved(&config_path)?;
+    log::info!(
+        "lzh-hole {} daemon starting: pid={} config={} allow_tun={allow_tun}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        config_path.display()
+    );
+    let result = run_to_shutdown(&config_path, allow_tun);
+    match &result {
+        Ok(_) => log::info!("daemon stopped"),
+        Err(error) => log::error!("daemon stopped with error: {error}"),
+    }
+    result
+}
+
+fn run_to_shutdown(config_path: &Path, allow_tun: bool) -> Result<ExitCode, DaemonError> {
+    let resolved = ServiceConfig::load_resolved(config_path)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -268,6 +292,53 @@ async fn run_async(
     run_result
 }
 
+/// Create utun with one route per peer, reclaiming routes an earlier instance
+/// of this node left behind and retrying transient failures a bounded number
+/// of times. The caller must hold the single-writer lock.
+fn create_overlay(config: TunConfig, peers: &[Ipv4Addr]) -> Result<OverlayRoutes, TunnelError> {
+    let mut delay = OVERLAY_FIRST_RETRY;
+    let mut attempt = 1;
+    loop {
+        match OverlayRoutes::create_reclaiming(config, peers) {
+            Ok((overlay, reclaimed)) => {
+                for route in reclaimed {
+                    log::warning!(
+                        "routes: removed a stale peer route left by an earlier instance: {route}"
+                    );
+                }
+                return Ok(overlay);
+            }
+            Err(error) if attempt < OVERLAY_ATTEMPTS && overlay_error_is_transient(&error) => {
+                log::warning!(
+                    "utun/routes: attempt {attempt}/{OVERLAY_ATTEMPTS} failed: {error}; \
+                     retrying in {}s",
+                    delay.as_secs()
+                );
+                // Startup only: the control socket is not served and no peer
+                // exists yet, so blocking this thread delays nothing else.
+                std::thread::sleep(delay);
+                delay = delay.saturating_mul(2);
+                attempt += 1;
+            }
+            Err(error) => {
+                log::error!("utun/routes: setup failed after {attempt} attempt(s): {error}");
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Whether an overlay setup failure may clear on its own. A conflicting route
+/// that survived reclamation belongs to somebody else and will not.
+fn overlay_error_is_transient(error: &TunnelError) -> bool {
+    matches!(
+        error,
+        TunnelError::Device(_)
+            | TunnelError::DeviceVerification(_)
+            | TunnelError::Route(RouteError::Io(_) | RouteError::Verification { .. })
+    )
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -362,6 +433,8 @@ struct Daemon {
     next_interface_check: Instant,
     bytes: ByteCounters,
     io_drops: DropCounters,
+    /// What the run log already reported, so it only logs transitions.
+    journal: LogMemory,
     snapshot: ServiceSnapshot,
     snapshot_tx: watch::Sender<ServiceSnapshot>,
 }
@@ -433,6 +506,22 @@ impl Daemon {
             None
         };
         let _ = &mut engines;
+        log::info!(
+            "identity {} self_vip {}; {} peer(s): {}",
+            actual_key.short_id(),
+            resolved.self_vip,
+            resolved.peers.len(),
+            resolved
+                .peers
+                .iter()
+                .map(|peer| format!(
+                    "{} relationship {}",
+                    journal::peer_label(&peer.peer_vip.to_string(), &peer.peer_key().to_string()),
+                    peer.relationship_id().to_hex().get(..8).unwrap_or_default()
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
 
         let ntfy_detail = if network_enabled {
             "one actor created for every relationship topic; not subscribed yet"
@@ -465,10 +554,21 @@ impl Daemon {
                 .iter()
                 .map(|peer| peer.peer_vip)
                 .collect::<Vec<_>>();
-            let overlay = OverlayRoutes::create(
+            let overlay = create_overlay(
                 TunConfig::new(resolved.self_vip).with_mtu(resolved.config.mtu),
                 &routes,
             )?;
+            log::info!(
+                "utun {} if_index={} mtu={}; routes {}",
+                overlay.tunnel().name(),
+                overlay.tunnel().if_index(),
+                resolved.config.mtu,
+                routes
+                    .iter()
+                    .map(|peer| format!("{peer}/32"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             let tun_status = ComponentStatus {
                 state: ComponentState::Healthy,
                 detail: Some(format!(
@@ -571,6 +671,7 @@ impl Daemon {
             next_interface_check: now + INTERFACE_CHECK_INTERVAL,
             bytes: ByteCounters::default(),
             io_drops: DropCounters::default(),
+            journal: LogMemory::default(),
             snapshot,
             snapshot_tx,
         };
@@ -657,16 +758,26 @@ impl Daemon {
                     self.overlay.as_ref().map(OverlayRoutes::tunnel),
                     self.resolved.config.mtu,
                 ) => LoopEvent::Tun(tun),
-                _ = tokio::signal::ctrl_c() => LoopEvent::Stop,
-                _ = sigterm.recv() => LoopEvent::Stop,
+                _ = tokio::signal::ctrl_c() => LoopEvent::Stop("SIGINT"),
+                _ = sigterm.recv() => LoopEvent::Stop("SIGTERM"),
                 changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() { LoopEvent::Stop } else { LoopEvent::Tick }
+                    if changed.is_err() || *shutdown.borrow() {
+                        LoopEvent::Stop("shutdown requested")
+                    } else {
+                        LoopEvent::Tick
+                    }
                 }
             };
             match event {
                 LoopEvent::Tick => self.housekeeping().await,
-                LoopEvent::Stop => return Ok(()),
-                LoopEvent::Command(None) => return Ok(()),
+                LoopEvent::Stop(reason) => {
+                    log::info!("stopping: {reason}");
+                    return Ok(());
+                }
+                LoopEvent::Command(None) => {
+                    log::warning!("stopping: control command channel closed");
+                    return Ok(());
+                }
                 LoopEvent::Command(Some(command)) => self.handle_command(command).await,
                 LoopEvent::Ntfy(None) => self.handle_ntfy_closed(),
                 LoopEvent::Ntfy(Some(event)) => self.handle_ntfy(event).await,
@@ -724,6 +835,7 @@ impl Daemon {
         self.ensure_mdns();
         self.maybe_start_stun().await;
         self.maybe_queue_requests();
+        self.log_transitions(now_ms);
     }
 
     async fn handle_command(&mut self, command: ServiceCommand) {
@@ -742,7 +854,7 @@ impl Daemon {
 
 enum LoopEvent {
     Tick,
-    Stop,
+    Stop(&'static str),
     Command(Option<ServiceCommand>),
     Ntfy(Option<NtfyEvent>),
     Udp(TransportDatagram),

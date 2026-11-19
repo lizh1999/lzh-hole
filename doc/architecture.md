@@ -54,6 +54,7 @@ CLI         → service, control, store, types
 - `daemon/dataplane.rs`：入向按 wire header 的 relationship 分流，出向按目的 VIP 选引擎；计数归到真正产生或消费流量的 peer，本层自己拒收的字节算节点级。
 - `daemon/lifecycle.rs`：物理接口/所有 IPv4 alias 的选择、5 秒拓扑复查、局部失效与资源清理；每次重投影为**每条**关系写入路径集（含空集）。
 - `daemon/status.rs`：逐 peer 观测 + 真正节点级的子系统；节点级 `current_path`/`candidates` 恒为空。
+- `daemon/journal.rs`：运行日志的状态变化检测：每个 housekeeping tick 对比已发布快照与上次记录，只在节点组件状态、逐 peer session/健康/路径/候选/ntfy/打洞发生变化时写一行；重复错误按 key 折叠（同文本 10 分钟一次），drop 计数每 10 分钟输出增量。写出由 crate 级 `log.rs` 负责：本地时区毫秒时间戳、单行清洗截断、令牌桶限速（突发 200 行，之后每 6 秒 1 行，并报告被抑制行数）。
 
 ## 3. 打洞流程
 
@@ -91,6 +92,8 @@ Bonjour 使用 `_lzh-hole._udp.local.`，TXT 为 `v=1`、`pk`、`addr`，SRV por
 每个 IPv4 包或分片都检查总长度、header checksum 和双方 VIP。错误 VIP、错误方向、过期 session/epoch、错误来源和重放均 fail closed。
 
 只使用一条专用 utun，以及**每个 peer 一条** `/32` host route。utun destination 保持 unset，避免 macOS 抢先创建路由；route 只精确清理自己安装且仍匹配的条目，从不安装前缀或默认路由。不改默认路由、DNS、PF 或现有 VPN。关闭时先清 route 再销毁 utun。
+
+已有同名 `/32` 一律不接管。唯一例外是启动时的残留回收：daemon 持有单 writer 锁后，删除网关等于本机 VIP、位于非当前 utun（或接口已无名字）的对端 `/32`——只有本节点的旧实例会留下这种路由，而锁证明它已不在运行。删除的是列表返回的原对象，随后照常安装新路由；其他网关或非 utun 接口的同名路由仍是冲突。utun/路由创建遇到瞬时错误（设备错误、内核返回的 I/O 错误、安装后暂不可见）在进程内有界重试 4 次（间隔 1/2/4 秒），避免开机竞态每次都付出 launchd 30 秒节流；冲突等永久错误立即失败。
 
 ## 5. 身份、配对与信令
 
@@ -133,6 +136,7 @@ Bonjour 使用 `_lzh-hole._udp.local.`，TXT 为 `v=1`、`pk`、`addr`，SRV por
 - Bonjour native refs/events、候选、重试和队列都有上限；接口撤销立即取消相应注册/浏览。native 扫描期限跨 select 取消保留，单条坏记录不取消其他服务；持续 PTR 存在时有界重解析补充 TTL。
 - 打洞失败后按 30 秒起、指数至 15 分钟退避重试；接口消失立即关闭该接口上的全部打洞 socket 并取消进行中的尝试。晋升失败（如 8 个 transport 已满）时关闭打洞 socket 并如实报告，绝不驱逐正在工作的数据面 socket。
 - 没有手动 reconnect 命令；离线测试通过测试专用组件注入。
+- 每条关系的 topic 由双方共享，ntfy 会把本节点自己发布的记录回送给自己。签名者为本节点且签名有效的记录被识别为回声并静默跳过：不计 `invalid_peer_record`、不覆盖 ntfy detail；只声称是本节点而签名无效的记录仍按伪造拒绝。
 
 ## 7. 控制接口
 

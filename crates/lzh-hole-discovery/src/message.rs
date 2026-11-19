@@ -15,7 +15,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use lzh_hole_types::{PeerRecordState, RelationshipId};
+use lzh_hole_types::{DiscoveryPublicKey, PeerRecordState, RelationshipId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::peer_record::{
@@ -284,6 +284,45 @@ impl SignedPayload {
         })
     }
 
+    /// Whether this payload is authentically signed by `key` as its sender.
+    ///
+    /// Every relationship topic is shared by both peers, so ntfy delivers this
+    /// node's own publications back to it. This tells such an echo apart from
+    /// a peer record without judging anything else about it: true only when
+    /// the record names `key` as sender AND the signature verifies under
+    /// `key`. A forged record that merely claims `key` returns false and is
+    /// still rejected by [`SignedPayload::verify`]. Never use this to accept
+    /// candidates.
+    pub fn is_signed_by(&self, key: &DiscoveryPublicKey) -> bool {
+        if self.check_shape().is_err() {
+            return false;
+        }
+        let Ok(body) = decode_hex_bounded(&self.record_body, MAX_RECORD_BODY_BYTES, "record body")
+        else {
+            return false;
+        };
+        let Some(signature) = decode_hex_bounded(&self.signature, 64, "signature")
+            .ok()
+            .and_then(|bytes| <[u8; 64]>::try_from(bytes).ok())
+        else {
+            return false;
+        };
+        let Ok(record) = ContactRecord::decode_body(&body) else {
+            return false;
+        };
+        if record.sender != *key {
+            return false;
+        }
+        VerifyingKey::from_bytes(key.as_bytes()).is_ok_and(|verifying| {
+            verifying
+                .verify_strict(
+                    &signing_transcript(self.kind, self.request_id, &body),
+                    &Signature::from_bytes(&signature),
+                )
+                .is_ok()
+        })
+    }
+
     fn check_shape(&self) -> Result<(), PayloadError> {
         if self.version != SIGNALING_SCHEMA_VERSION {
             return Err(PayloadError::UnsupportedVersion(self.version));
@@ -470,6 +509,34 @@ mod tests {
         )
         .unwrap();
         (payload, sender, receiver)
+    }
+
+    #[test]
+    fn an_own_echo_is_recognised_only_with_a_valid_own_signature() {
+        let (payload, sender, receiver) = signed(100);
+        assert!(payload.is_signed_by(&public(&sender)));
+        // The receiver sees a peer record, not its own echo.
+        assert!(!payload.is_signed_by(&public(&receiver)));
+
+        // A record that claims our key but is signed by somebody else is not
+        // an echo: it stays a rejected forgery.
+        let forger = key(9);
+        let mut forged = payload.clone();
+        let transcript = signing_transcript(
+            payload.kind,
+            payload.request_id,
+            &hex::decode(&payload.record_body).unwrap(),
+        );
+        forged.signature = hex::encode(forger.sign(&transcript).to_bytes());
+        assert!(!forged.is_signed_by(&public(&sender)));
+
+        // Any tampering with a genuine echo also disqualifies it.
+        let mut changed = payload.clone();
+        changed.kind = MessageKind::Reply;
+        assert!(!changed.is_signed_by(&public(&sender)));
+        let mut garbage = payload;
+        garbage.signature = "zz".repeat(64);
+        assert!(!garbage.is_signed_by(&public(&sender)));
     }
 
     #[test]

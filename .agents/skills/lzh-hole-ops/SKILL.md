@@ -115,6 +115,21 @@ plist 参数固定为 `daemon --config /etc/lzh-hole/config.toml --allow-tun`，
 - `netstat -rn -f inet` 中不再有对端 VIP 的 `/32` 路由。
 
 超时未清理时先确认进程确已退出、路径确属本程序，再报告用户决定，不盲删。
+daemon 启动时会在持有单 writer 锁后自动删除**本节点旧实例**遗留的对端 `/32`（网关为本机 VIP、位于非当前 utun 的那些），并在运行日志中逐条记录；网关或接口不属于本程序的同名路由仍按冲突处理、启动失败，需人工确认。
+
+### 运行日志
+
+daemon 把运行日志写到 stderr，launchd 重定向到 `/var/log/lzh-hole/daemon.stderr.log`（需 root 读）：
+
+```sh
+sudo tail -n 100 /var/log/lzh-hole/daemon.stderr.log
+sudo grep -E 'peer 10\.203\.0\.3' /var/log/lzh-hole/daemon.stderr.log | tail -n 50
+```
+
+- 每行格式 `YYYY-MM-DD HH:MM:SS.mmm +0800 LEVEL 内容`，与 `log show` 时间对齐，可直接和 configd 的接口事件对照。
+- 只记录启动/退出（含 SIGTERM/SIGINT 原因与路由清理结果）、utun/路由创建与重试、socket 打开/退役、各 transport 的 STUN 映射变化、ntfy 订阅/发布/错误、收到的签名记录（接受或拒绝原因），以及逐 peer 的 session、`direct_reachable`/`currently_healthy`、选中路径、已验证候选、ntfy、打洞状态的**变化**；drop 计数每 10 分钟输出一次增量。不记录逐包活动，也不含 PSK、私钥或签名载荷。
+- 重复错误同文本 10 分钟内只记一次并注明折叠次数；整体限速为突发 200 行、之后每 6 秒 1 行，被抑制的行数会在恢复时报告。日志文件不自动轮转。
+- 本节点自己发布的记录会被同一 topic 回送，daemon 识别后静默跳过，不计 `invalid_peer_record`、不覆盖 ntfy detail；因此该计数与拒绝日志只反映真正来自他方的问题记录。
 
 ## 升级流程
 
@@ -154,6 +169,7 @@ sudo rm /usr/local/libexec/lzh-hole   # 仅在确认不再需要时
 | 0 个对端候选 / 信令不通 | LAN 检查 Bonjour、同网段地址和接口限制；公网检查 ntfy 状态与限流。解析失败时 doctor 的 detail 会给出 dns error 的具体原因（网关不可达、答案被拒或超时），据此判断是网关 DNS 还是网络出口问题。注意解析器是「DHCP option 6 → 默认网关」的链，任一可用即可；两个都不应答才是网络问题 |
 | 有候选但不 healthy | 区分 LAN / 公网候选；同出口公网路径可能受 NAT 回环限制，LAN 检查实际接口和对端地址。需要抓包时 `sudo tcpdump -ni <ifname> udp port 51000`，须用户确认，取证后停止 |
 | ping 不通但 healthy | utun 是否存在、对端 VIP `/32` 路由是否指向本程序 utun、`drops` 原因 |
+| 某一对曾经断过、想知道何时及为何 | 看运行日志中该 peer 的 session/健康/路径变化时间点，再用 `log show --predicate 'process == "configd"'` 对照同一时间的接口事件 |
 
 ## 逐对验收
 

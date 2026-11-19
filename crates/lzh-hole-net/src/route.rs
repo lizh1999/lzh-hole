@@ -4,6 +4,12 @@
 //! only deletes a listed route that still has the exact destination, local
 //! gateway and utun interface installed by this guard. A replaced route is left
 //! alone rather than risking deletion of somebody else's resource.
+//!
+//! The one exception is [`PeerHostRoute::reclaim_orphans`]: a route to a peer
+//! of this node whose gateway is this node's own overlay address, on a utun
+//! other than the current one, can only have been left by an earlier instance
+//! of this node. It is deleted, never adopted, and only by a caller that holds
+//! the node's single-writer lock. Any other pre-existing route stays a conflict.
 
 use std::fmt;
 use std::io;
@@ -99,6 +105,28 @@ impl PeerHostRoute {
         Ok(Self {
             inner: RouteGuard::install(backend, route, local, peer)?,
         })
+    }
+
+    /// Delete `peer/32` routes an earlier instance of this node left behind.
+    ///
+    /// A route is an orphan only if it is a plain unicast, non-scoped
+    /// `peer/32` whose gateway is `local` (this node's own overlay address)
+    /// and whose interface is a utun other than `current_if_index`, or an
+    /// interface that no longer resolves to a name. Routes with any other
+    /// gateway or interface are left untouched and still make
+    /// [`PeerHostRoute::install`] report a conflict.
+    ///
+    /// The caller MUST hold the node's single-writer lock: that is what proves
+    /// no live instance of this node still owns such a route. Returns the
+    /// removed routes for logging.
+    pub fn reclaim_orphans(
+        local: Ipv4Addr,
+        peer: Ipv4Addr,
+        current_if_index: u32,
+    ) -> Result<Vec<String>, RouteError> {
+        validate_config(local, peer, current_if_index, "utun")?;
+        let mut backend = SystemRoutes::new()?;
+        reclaim_orphans(&mut backend, local, peer, current_if_index)
     }
 
     /// Peer virtual IPv4 address owned by this route guard.
@@ -221,6 +249,26 @@ impl<B: RouteBackend> Drop for RouteGuard<B> {
     }
 }
 
+fn reclaim_orphans<B: RouteBackend>(
+    backend: &mut B,
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    current_if_index: u32,
+) -> Result<Vec<String>, RouteError> {
+    let orphans: Vec<Route> = backend
+        .list()?
+        .into_iter()
+        .filter(|route| is_orphaned_route(route, local, peer, current_if_index))
+        .collect();
+    let mut removed = Vec::with_capacity(orphans.len());
+    for orphan in orphans {
+        // Delete the listed object itself, never a fresh prefix-only route.
+        backend.delete(&orphan)?;
+        removed.push(orphan.to_string());
+    }
+    Ok(removed)
+}
+
 fn validate_config(
     local: Ipv4Addr,
     peer: Ipv4Addr,
@@ -275,6 +323,20 @@ fn is_owned_route(route: &Route, local: Ipv4Addr, peer: Ipv4Addr, if_index: Opti
     is_peer_prefix(route, peer)
         && route.gateway() == Some(IpAddr::V4(local))
         && route.if_index() == if_index
+        && route.kind() == RouteKind::Unicast
+        && !route.if_scope()
+}
+
+fn is_orphaned_route(
+    route: &Route,
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    current_if_index: u32,
+) -> bool {
+    is_peer_prefix(route, peer)
+        && route.gateway() == Some(IpAddr::V4(local))
+        && route.if_index() != Some(current_if_index)
+        && route.if_name().is_none_or(|name| name.starts_with("utun"))
         && route.kind() == RouteKind::Unicast
         && !route.if_scope()
 }
@@ -409,6 +471,73 @@ mod tests {
         ));
         assert!(matches!(error, RouteError::Verification { .. }));
         assert!(backend.0.borrow().deleted.is_empty());
+    }
+
+    #[test]
+    fn only_our_own_orphans_on_another_utun_are_reclaimed() {
+        let backend = MockBackend::default();
+        // Left by an earlier instance: our gateway, a utun that is not ours now.
+        let orphan = host_route(local(), peer(), 29, "utun8");
+        // Our gateway but an interface that no longer resolves to a name.
+        let nameless = Route::new(IpAddr::V4(peer()), 32)
+            .with_gateway(IpAddr::V4(local()))
+            .with_if_index(31);
+        // Somebody else's: another gateway, a non-utun interface, our current utun.
+        let foreign_gateway = Route::new(IpAddr::V4(peer()), 32)
+            .with_gateway(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)))
+            .with_if_index(30)
+            .with_if_name("utun9".to_owned());
+        let foreign_interface = Route::new(IpAddr::V4(peer()), 32)
+            .with_gateway(IpAddr::V4(local()))
+            .with_if_index(4)
+            .with_if_name("en0".to_owned());
+        let current = route();
+        let other_peer = host_route(local(), Ipv4Addr::new(10, 66, 0, 3), 29, "utun8");
+        backend.0.borrow_mut().routes = vec![
+            orphan.clone(),
+            nameless.clone(),
+            foreign_gateway.clone(),
+            foreign_interface.clone(),
+            current.clone(),
+            other_peer.clone(),
+        ];
+
+        let mut reclaimer = backend.clone();
+        let removed = reclaim_orphans(&mut reclaimer, local(), peer(), 42).unwrap();
+        assert_eq!(removed, vec![orphan.to_string(), nameless.to_string()]);
+        let state = backend.0.borrow();
+        assert_eq!(state.deleted, vec![orphan, nameless]);
+        assert_eq!(
+            state.routes,
+            vec![foreign_gateway, foreign_interface, current, other_peer]
+        );
+    }
+
+    #[test]
+    fn a_reclaimed_orphan_no_longer_blocks_installation() {
+        let backend = MockBackend::default();
+        backend.0.borrow_mut().routes = vec![host_route(local(), peer(), 29, "utun8")];
+        assert!(matches!(
+            install_error(RouteGuard::install(
+                backend.clone(),
+                route(),
+                local(),
+                peer()
+            )),
+            RouteError::Conflict { .. }
+        ));
+
+        let mut reclaimer = backend.clone();
+        assert_eq!(
+            reclaim_orphans(&mut reclaimer, local(), peer(), 42)
+                .unwrap()
+                .len(),
+            1
+        );
+        let guard = RouteGuard::install(backend.clone(), route(), local(), peer()).unwrap();
+        assert_eq!(backend.0.borrow().routes, vec![route()]);
+        guard.close().unwrap();
+        assert!(backend.0.borrow().routes.is_empty());
     }
 
     #[test]

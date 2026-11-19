@@ -192,6 +192,13 @@ impl Tunnel {
         PeerHostRoute::install(self.config.local, peer, self.if_index, &self.name)
     }
 
+    /// Delete `peer/32` routes an earlier instance of this node left behind on
+    /// another utun. See [`PeerHostRoute::reclaim_orphans`]; the caller must
+    /// hold the node's single-writer lock.
+    pub fn reclaim_orphaned_peer_routes(&self, peer: Ipv4Addr) -> Result<Vec<String>, RouteError> {
+        PeerHostRoute::reclaim_orphans(self.config.local, peer, self.if_index)
+    }
+
     /// Immutable tunnel configuration.
     pub fn config(&self) -> TunConfig {
         self.config

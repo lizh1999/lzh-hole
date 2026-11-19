@@ -203,6 +203,11 @@ impl PeerRuntime {
         let _ = self.drops.record(reason, count);
     }
 
+    /// `10.203.0.2(gzs398af)`, as used throughout the run log.
+    pub fn label(&self) -> String {
+        super::journal::peer_label(&self.peer_vip.to_string(), &self.peer_key.to_string())
+    }
+
     /// The policy a record must satisfy to be usable by this relationship.
     ///
     /// `forbidden_addresses` must contain this node's own overlay address and

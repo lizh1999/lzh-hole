@@ -383,6 +383,18 @@ impl Daemon {
             .receive_stun(id.0, metadata.source, packet, self.monotonic_ms())
         {
             Ok(Some(mapping)) => {
+                if self.journal.stun_changed(id.0, mapping.endpoint) {
+                    let socket = self
+                        .transports
+                        .get(id)
+                        .map(|socket| format!("{} {}", socket.interface, socket.local))
+                        .unwrap_or_default();
+                    log::info!(
+                        "stun: transport {} ({socket}) maps to {}",
+                        id.0,
+                        mapping.endpoint
+                    );
+                }
                 self.stun_status = component(
                     ComponentState::Healthy,
                     format!(
@@ -401,6 +413,7 @@ impl Daemon {
     /// The single ntfy actor stopped. Every relationship loses coordination;
     /// none of them loses its UDP data path or its persisted pacing budget.
     pub(super) fn handle_ntfy_closed(&mut self) {
+        log::error!("ntfy: actor stopped; coordination is unavailable until restart");
         self.ntfy_events = None;
         for peer in self.peers.values_mut() {
             peer.ntfy.subscribed = false;
@@ -422,6 +435,10 @@ impl Daemon {
                     self.record_drop("unknown_relationship_event", 1);
                     return;
                 };
+                log::info!(
+                    "peer {}: ntfy subscribed (cached_replay={cached_replay})",
+                    peer.label()
+                );
                 peer.ntfy.subscribed = true;
                 peer.ntfy.clear_block();
                 peer.ntfy.status = ComponentStatus {
@@ -456,6 +473,10 @@ impl Daemon {
                     self.record_drop("unknown_relationship_event", 1);
                     return;
                 };
+                log::info!(
+                    "peer {}: ntfy published signed {kind:?} {request_id}",
+                    peer.label()
+                );
                 peer.ntfy.clear_block();
                 let now = now_unix_ms();
                 if peer.ntfy.subscribed {
@@ -489,6 +510,10 @@ impl Daemon {
                     peer.exchange.cancel_request(request_id);
                     peer.public.request_failed(request_id, now);
                 }
+                log::warning!(
+                    "peer {}: ntfy {kind:?} {request_id} discarded without POST success: {detail}",
+                    peer.label()
+                );
                 let status = peer.ntfy.degraded(format!(
                     "signed payload discarded without POST success: {detail}"
                 ));
@@ -501,6 +526,21 @@ impl Daemon {
                 retry_after,
             } => {
                 let latest = format!("ntfy {operation}: {detail}; UDP state is independent");
+                let scope = match relationship.and_then(|id| self.peers.get(&id)) {
+                    Some(peer) => format!("peer {}", peer.label()),
+                    None => "host".to_owned(),
+                };
+                let text = match retry_after {
+                    Some(delay) => format!("{latest}; retry after {}s", delay.as_secs()),
+                    None => latest.clone(),
+                };
+                if let Some(folded) = self.journal.repeated(
+                    &format!("ntfy:{scope}:{operation}"),
+                    &text,
+                    self.monotonic_ms(),
+                ) {
+                    log::warning!("{scope}: {text}{}", journal::folded_suffix(folded));
+                }
                 // A host-level failure is reported against every relationship;
                 // an attributed one only against its own, so one relationship's
                 // stream failure never marks another relationship degraded.
@@ -565,17 +605,51 @@ impl Daemon {
             flags,
             punch_offer_deadline,
         };
+        // Both peers publish to the same relationship topic, so ntfy hands
+        // our own publications back to us. An authentic echo is neither a
+        // peer record nor an attack: it is skipped without counting a drop or
+        // overwriting the diagnostic a genuine peer record would leave.
+        if payload.is_signed_by(&self_key) {
+            return;
+        }
+        let repeat_now = monotonic;
         let Some(peer) = self.peers.get_mut(&relationship) else {
             return;
         };
+        let label = peer.label();
         let (updates, verified) = match facts.accept_payload(peer, &payload) {
             Ok(value) => value,
             Err(detail) => {
                 peer.record_drop("invalid_peer_record", 1);
-                peer.ntfy.write_detail(detail);
+                peer.ntfy.write_detail(detail.clone());
+                if let Some(folded) =
+                    self.journal
+                        .repeated(&format!("record:{label}"), &detail, repeat_now)
+                {
+                    log::warning!(
+                        "peer {label}: ntfy message {ntfy_id}: {detail}{}",
+                        journal::folded_suffix(folded)
+                    );
+                }
                 return;
             }
         };
+        self.journal.clear(&format!("record:{label}"));
+        log::info!(
+            "peer {label}: accepted signed {:?} record seq={} via ntfy ({delivery:?}) with {} \
+             candidate(s): {}",
+            verified.kind,
+            verified.validated.record.record_seq,
+            verified.validated.record.candidates.len(),
+            verified
+                .validated
+                .record
+                .candidates
+                .iter()
+                .map(|candidate| candidate.endpoint.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         peer.ntfy.write_detail(format!(
             "verified ntfy message {ntfy_id} as {delivery:?}; candidates only, not online evidence"
         ));

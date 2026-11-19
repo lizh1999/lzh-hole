@@ -35,6 +35,7 @@ impl Daemon {
         let (size, metadata) = match result {
             Ok(value) => value,
             Err(error) => {
+                log::warning!("transport {} receive failed: {error}", id.0);
                 self.record_drop("udp_recv_failed", 1);
                 self.snapshot.session.detail = Some(format!(
                     "transport {} receive failed: {error}; other transports retained",
@@ -86,6 +87,15 @@ impl Daemon {
         let size = match result {
             Ok(size) => size,
             Err(error) => {
+                if let Some(folded) =
+                    self.journal
+                        .repeated("tun_read", &error.to_string(), self.monotonic_ms())
+                {
+                    log::error!(
+                        "utun read failed: {error}{}",
+                        journal::folded_suffix(folded)
+                    );
+                }
                 self.record_drop("tun_read_failed", 1);
                 self.tun_status = component(
                     ComponentState::Failed,

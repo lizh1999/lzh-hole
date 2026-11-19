@@ -9,6 +9,9 @@
 //!   verified by [`crate::route`], which stays the single owner of that rule.
 //! * A pre-existing route for the same `/32`, even an identical one, is a
 //!   [`RouteError::Conflict`]. Nothing is ever adopted and later deleted.
+//!   [`OverlayRoutes::create_reclaiming`] first deletes only the routes an
+//!   earlier instance of this very node left on another utun (gateway equal to
+//!   our own overlay address); the caller must hold the single-writer lock.
 //! * A failed [`OverlayRoutes::create`] leaves no partial mesh: every route
 //!   installed by that call is removed and utun is closed before the error is
 //!   returned.
@@ -69,6 +72,9 @@ pub trait OverlayTunnel: sealed::Sealed + Sized {
 
     /// Install exactly one owned `/32` host route to `peer`.
     fn install_peer_route(&self, peer: Ipv4Addr) -> Result<Self::Route, RouteError>;
+
+    /// Delete `peer/32` routes an earlier instance of this node left behind.
+    fn reclaim_orphaned_peer_routes(&self, peer: Ipv4Addr) -> Result<Vec<String>, RouteError>;
 }
 
 impl sealed::Sealed for Tunnel {}
@@ -82,6 +88,10 @@ impl OverlayTunnel for Tunnel {
 
     fn install_peer_route(&self, peer: Ipv4Addr) -> Result<Self::Route, RouteError> {
         Tunnel::install_peer_route(self, peer)
+    }
+
+    fn reclaim_orphaned_peer_routes(&self, peer: Ipv4Addr) -> Result<Vec<String>, RouteError> {
+        Tunnel::reclaim_orphaned_peer_routes(self, peer)
     }
 }
 
@@ -123,6 +133,14 @@ impl<T: OverlayTunnel> OverlayRoutes<T> {
     }
 
     fn create_inner(config: TunConfig, peers: &[Ipv4Addr]) -> Result<Self, TunnelError> {
+        Self::create_with(config, peers, false).map(|(overlay, _)| overlay)
+    }
+
+    fn create_with(
+        config: TunConfig,
+        peers: &[Ipv4Addr],
+        reclaim: bool,
+    ) -> Result<(Self, Vec<String>), TunnelError> {
         if peers.len() > MAX_OVERLAY_ROUTES {
             return Err(TunnelError::InvalidConfig(
                 "initial peer count exceeds the maximum number of overlay routes",
@@ -131,8 +149,17 @@ impl<T: OverlayTunnel> OverlayRoutes<T> {
 
         let tunnel = T::create(config)?;
         let mut routes: BTreeMap<Ipv4Addr, T::Route> = BTreeMap::new();
+        let mut reclaimed = Vec::new();
         for peer in peers {
-            if let Err(error) = Self::install_into(&mut routes, &tunnel, *peer) {
+            let installed = if reclaim {
+                tunnel
+                    .reclaim_orphaned_peer_routes(*peer)
+                    .map(|removed| reclaimed.extend(removed))
+            } else {
+                Ok(())
+            }
+            .and_then(|()| Self::install_into(&mut routes, &tunnel, *peer));
+            if let Err(error) = installed {
                 // Roll back everything this call installed, routes first, then
                 // utun, so a partial mesh is never left behind. Cleanup errors
                 // are deliberately not reported: the install failure is the
@@ -145,7 +172,7 @@ impl<T: OverlayTunnel> OverlayRoutes<T> {
             }
         }
 
-        Ok(Self { routes, tunnel })
+        Ok((Self { routes, tunnel }, reclaimed))
     }
 
     fn install_inner(&mut self, peer: Ipv4Addr) -> Result<(), RouteError> {
@@ -197,6 +224,21 @@ impl OverlayRoutes {
     /// so a partial mesh is never left behind.
     pub fn create(config: TunConfig, peers: &[Ipv4Addr]) -> Result<Self, TunnelError> {
         Self::create_inner(config, peers)
+    }
+
+    /// Like [`OverlayRoutes::create`], but before each peer's route is
+    /// installed, delete that peer's `/32` routes an earlier instance of this
+    /// node left on another utun (see
+    /// [`crate::route::PeerHostRoute::reclaim_orphans`]).
+    ///
+    /// The caller MUST hold the node's single-writer lock. Returns the overlay
+    /// together with every route that was removed, for logging. Any route
+    /// that is not provably our own orphan is still a conflict.
+    pub fn create_reclaiming(
+        config: TunConfig,
+        peers: &[Ipv4Addr],
+    ) -> Result<(Self, Vec<String>), TunnelError> {
+        Self::create_with(config, peers, true)
     }
 
     /// The utun carrying these routes.
@@ -251,6 +293,11 @@ mod tests {
         present: BTreeSet<Ipv4Addr>,
         /// Peers whose installation must fail as a pre-existing conflict.
         conflicts: BTreeSet<Ipv4Addr>,
+        /// Peers with a route left by an earlier instance of this node. Such a
+        /// route conflicts until it is reclaimed.
+        orphans: BTreeSet<Ipv4Addr>,
+        /// Every reclaim attempt, in order.
+        reclaims: Vec<Ipv4Addr>,
         /// Peers whose cleanup must report an external replacement.
         replaced: BTreeSet<Ipv4Addr>,
         /// Every install attempt, as `(local, peer)`.
@@ -349,7 +396,10 @@ mod tests {
         fn install_peer_route(&self, peer: Ipv4Addr) -> Result<Self::Route, RouteError> {
             with_state(|state| {
                 state.installs.push((self.config.local(), peer));
-                if state.conflicts.contains(&peer) || state.present.contains(&peer) {
+                if state.conflicts.contains(&peer)
+                    || state.orphans.contains(&peer)
+                    || state.present.contains(&peer)
+                {
                     return Err(RouteError::Conflict {
                         peer,
                         route: format!("{peer}/32 via {IF_NAME}"),
@@ -359,6 +409,17 @@ mod tests {
                 Ok(MockRoute {
                     peer,
                     settled: Cell::new(false),
+                })
+            })
+        }
+
+        fn reclaim_orphaned_peer_routes(&self, peer: Ipv4Addr) -> Result<Vec<String>, RouteError> {
+            with_state(|state| {
+                state.reclaims.push(peer);
+                Ok(if state.orphans.remove(&peer) {
+                    vec![format!("{peer}/32 orphan")]
+                } else {
+                    Vec::new()
                 })
             })
         }
@@ -448,6 +509,50 @@ mod tests {
             assert_eq!(state.tunnel_created, 1);
             assert_eq!(state.tunnel_drops, 1);
             assert!(!state.tunnel_alive);
+        });
+    }
+
+    #[test]
+    fn reclaiming_create_removes_only_orphans_and_still_refuses_conflicts() {
+        reset();
+        with_state(|state| {
+            state.orphans.insert(peer(4));
+        });
+        // Without reclaiming, our own orphan is a conflict like any other.
+        let error = expect_error(create(&[peer(4), peer(5)]));
+        assert!(matches!(
+            error,
+            TunnelError::Route(RouteError::Conflict { .. })
+        ));
+        with_state(|state| assert!(state.reclaims.is_empty()));
+
+        let (overlay, reclaimed) =
+            MockOverlay::create_with(config(), &[peer(4), peer(5)], true).unwrap();
+        assert_eq!(reclaimed, vec![format!("{}/32 orphan", peer(4))]);
+        assert_eq!(
+            overlay.peers_inner().collect::<Vec<_>>(),
+            vec![peer(4), peer(5)]
+        );
+        with_state(|state| assert_eq!(state.reclaims, vec![peer(4), peer(5)]));
+        drop(overlay);
+
+        // A foreign route is never reclaimed and still rolls back the mesh.
+        reset();
+        with_state(|state| {
+            state.conflicts.insert(peer(5));
+        });
+        let error = match MockOverlay::create_with(config(), &[peer(4), peer(5)], true) {
+            Ok(_) => panic!("a foreign conflict must not be reclaimed"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            TunnelError::Route(RouteError::Conflict { .. })
+        ));
+        with_state(|state| {
+            assert!(state.present.is_empty());
+            assert_eq!(state.closed, vec![peer(4)]);
+            assert_eq!(state.tunnel_drops, 1);
         });
     }
 

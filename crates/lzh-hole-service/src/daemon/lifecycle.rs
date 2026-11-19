@@ -18,11 +18,22 @@ impl Daemon {
             return;
         }
         let snapshots = match enumerate_interface_prefixes() {
-            Ok(snapshots) => snapshots,
+            Ok(snapshots) => {
+                if self.journal.clear("interfaces") {
+                    log::info!("interfaces: snapshot available again");
+                }
+                snapshots
+            }
             Err(error) => {
-                self.snapshot.session.detail = Some(format!(
-                    "interface snapshot unavailable: {error}; retained sockets unchanged"
-                ));
+                let text =
+                    format!("interface snapshot unavailable: {error}; retained sockets unchanged");
+                if let Some(folded) =
+                    self.journal
+                        .repeated("interfaces", &text, self.monotonic_ms())
+                {
+                    log::warning!("interfaces: {text}{}", journal::folded_suffix(folded));
+                }
+                self.snapshot.session.detail = Some(text);
                 return;
             }
         };
@@ -74,6 +85,7 @@ impl Daemon {
             self.stop_punch(now_unix_ms());
         }
         for (name, address) in desired {
+            let key = format!("socket:{name}/{address}");
             match self.transports.open(
                 &mut self.transport_ids,
                 &name,
@@ -83,12 +95,29 @@ impl Daemon {
                 // STUN registration is not decided here: it follows the
                 // public route of the whole socket set below, so a retained
                 // socket that gains or loses a route still converges.
-                Ok(_) => {}
+                Ok(id) => {
+                    self.journal.clear(&key);
+                    if !old.contains(&id)
+                        && let Some(socket) = self.transports.get(id)
+                    {
+                        log::info!(
+                            "transport {} opened on {} {} (if_index {})",
+                            id.0,
+                            socket.interface,
+                            socket.local,
+                            socket.interface_index
+                        );
+                    }
+                }
                 Err(error) => {
                     record_interface_failure(&mut self.interface_failures, &name);
-                    self.snapshot.session.detail = Some(format!(
+                    let text = format!(
                         "physical socket {name}/{address}: {error}; other sockets retained"
-                    ));
+                    );
+                    if let Some(folded) = self.journal.repeated(&key, &text, self.monotonic_ms()) {
+                        log::warning!("{text}{}", journal::folded_suffix(folded));
+                    }
+                    self.snapshot.session.detail = Some(text);
                 }
             }
         }
@@ -196,6 +225,15 @@ impl Daemon {
 
     pub(super) fn retire_transport(&mut self, id: TransportId) {
         let index = self.transports.get(id).map(|socket| socket.interface_index);
+        if let Some(socket) = self.transports.get(id) {
+            log::warning!(
+                "transport {} retired ({} {}); its paths and STUN mappings are withdrawn",
+                id.0,
+                socket.interface,
+                socket.local
+            );
+        }
+        self.journal.forget_transport(id.0);
         if self.transports.remove(id) {
             self.promoted_transports.remove(&id);
             if self
@@ -397,6 +435,10 @@ impl Daemon {
             let owned = overlay.peers().collect::<Vec<_>>();
             match overlay.close() {
                 Ok(()) => {
+                    log::info!(
+                        "routes: removed {} owned peer route(s) and closed utun",
+                        owned.len()
+                    );
                     self.tun_status.state = ComponentState::Stopped;
                     self.route_status.state = ComponentState::Stopped;
                     self.route_status.detail = Some(format!(
@@ -409,6 +451,7 @@ impl Daemon {
                     ));
                 }
                 Err(error) => {
+                    log::error!("routes: utun/route cleanup failed: {error}");
                     self.tun_status = component(
                         ComponentState::Failed,
                         format!("utun/route cleanup failed: {error}"),

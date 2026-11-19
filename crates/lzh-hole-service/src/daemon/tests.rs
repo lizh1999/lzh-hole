@@ -610,7 +610,7 @@ async fn matched_live_reply_schedules_refresh_instead_of_another_immediate_reque
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn received_self_reject_and_verified_payload_preserve_the_active_block() {
+async fn received_echo_reject_and_verified_payload_preserve_the_active_block() {
     let (_temp, mut daemon) = offline_daemon();
     let rel = only(&daemon);
     daemon
@@ -636,6 +636,7 @@ async fn received_self_reject_and_verified_payload_preserve_the_active_block() {
         &daemon.signing_key.clone(),
     )
     .unwrap();
+    let before = peer_of(&daemon).ntfy.status.clone();
     daemon
         .handle_ntfy(NtfyEvent::Received {
             relationship: rel,
@@ -644,10 +645,35 @@ async fn received_self_reject_and_verified_payload_preserve_the_active_block() {
             ntfy_id: "self-message".to_owned(),
         })
         .await;
+    // Our own publication echoed back by the shared topic is not a rejected
+    // peer record: no drop, and the diagnostic is left exactly as it was.
+    assert_eq!(peer_of(&daemon).ntfy.status, before);
+    assert_eq!(peer_of(&daemon).drops.total, 0);
+
+    // A record signed by a key this relationship does not pin is rejected,
+    // counted, and still keeps the active block visible.
+    let stranger = SigningKey::from_bytes(&[9; 32]);
+    let stranger_key = DiscoveryPublicKey::from_bytes(stranger.verifying_key().to_bytes());
+    let stranger_payload = SignedPayload::sign(
+        MessageKind::Request,
+        RequestId::from_hex("03030303030303030303030303030303").unwrap(),
+        &contact_record_for(rel, stranger_key, self_key()),
+        &stranger,
+    )
+    .unwrap();
+    daemon
+        .handle_ntfy(NtfyEvent::Received {
+            relationship: rel,
+            payload: stranger_payload,
+            delivery: Delivery::Live,
+            ntfy_id: "stranger-message".to_owned(),
+        })
+        .await;
     let detail = peer_of(&daemon).ntfy.status.detail.as_deref().unwrap();
     assert!(detail.contains("operation budget"), "{detail}");
     assert!(detail.contains("signed payload rejected"), "{detail}");
     assert!(detail.contains(&deadline.to_string()), "{detail}");
+    assert_eq!(peer_of(&daemon).drops.reasons["invalid_peer_record"], 1);
 
     let peer_record = contact_record_for(rel, peer_key(), self_key());
     let peer_payload = SignedPayload::sign(
@@ -1113,4 +1139,117 @@ async fn stun_registration_tracks_the_route_of_a_retained_socket() {
     // A route appearing later registers the already open socket.
     daemon.sync_stun_registrations(&std::collections::BTreeSet::from([index]));
     assert_eq!(registered_stun_transports(&daemon), vec![id.0]);
+}
+
+#[test]
+fn only_overlay_failures_that_can_clear_are_retried() {
+    use lzh_hole_net::route::RouteError;
+    let transient = [
+        TunnelError::Device(std::io::Error::from_raw_os_error(libc::ESRCH)),
+        TunnelError::DeviceVerification("utun not ready".to_owned()),
+        TunnelError::Route(RouteError::Io(std::io::Error::from_raw_os_error(
+            libc::ESRCH,
+        ))),
+        TunnelError::Route(RouteError::Verification {
+            peer: peer_vip(),
+            detail: "not visible yet",
+        }),
+    ];
+    for error in &transient {
+        assert!(overlay_error_is_transient(error), "{error}");
+    }
+    let permanent = [
+        TunnelError::InvalidConfig("bad"),
+        TunnelError::Route(RouteError::Conflict {
+            peer: peer_vip(),
+            route: "somebody else's".to_owned(),
+        }),
+        TunnelError::Route(RouteError::InvalidConfig("bad")),
+        TunnelError::Route(RouteError::Changed(peer_vip())),
+    ];
+    for error in &permanent {
+        assert!(!overlay_error_is_transient(error), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_run_log_reports_transitions_once_and_echoes_never() {
+    let (_temp, mut daemon) = offline_daemon();
+    let rel = only(&daemon);
+    let _ = crate::log::take_captured();
+
+    daemon.publish_snapshot();
+    daemon.log_transitions(1_000);
+    let first = crate::log::take_captured();
+    let label = format!("peer {PEER_VIP}({})", peer_key().short_id());
+    assert!(
+        first
+            .iter()
+            .any(|line| line.contains(&format!("{label}: session none -> "))),
+        "{first:#?}"
+    );
+    assert!(
+        first
+            .iter()
+            .any(|line| line.contains(&format!("{label}: verified candidates none"))),
+        "{first:#?}"
+    );
+
+    // Nothing changed: nothing is logged.
+    daemon.publish_snapshot();
+    daemon.log_transitions(2_000);
+    assert!(crate::log::take_captured().is_empty());
+
+    // Our own echo is silent; a genuine peer record is logged once.
+    let own = SignedPayload::sign(
+        MessageKind::Request,
+        RequestId::from_hex("04040404040404040404040404040404").unwrap(),
+        &contact_record_for(rel, self_key(), peer_key()),
+        &daemon.signing_key.clone(),
+    )
+    .unwrap();
+    daemon
+        .handle_signed_payload(rel, own, Delivery::Live, "echo")
+        .await;
+    assert!(crate::log::take_captured().is_empty());
+
+    let peer = SignedPayload::sign(
+        MessageKind::Request,
+        RequestId::from_hex("05050505050505050505050505050505").unwrap(),
+        &contact_record_for(rel, peer_key(), self_key()),
+        &peer_signing_key(),
+    )
+    .unwrap();
+    daemon
+        .handle_signed_payload(rel, peer, Delivery::Live, "peer")
+        .await;
+    let lines = crate::log::take_captured();
+    assert!(
+        lines.iter().any(
+            |line| line.contains(&format!("{label}: accepted signed Request record"))
+                && line.contains("8.8.4.4:50000")
+        ),
+        "{lines:#?}"
+    );
+
+    // The same rejection repeated is folded into one line.
+    let stranger = SigningKey::from_bytes(&[9; 32]);
+    let stranger_key = DiscoveryPublicKey::from_bytes(stranger.verifying_key().to_bytes());
+    for index in 0..3u8 {
+        let payload = SignedPayload::sign(
+            MessageKind::Request,
+            RequestId::from_hex(&format!("{:02x}", 0x60 + index).repeat(16)).unwrap(),
+            &contact_record_for(rel, stranger_key, self_key()),
+            &stranger,
+        )
+        .unwrap();
+        daemon
+            .handle_signed_payload(rel, payload, Delivery::Live, "stranger")
+            .await;
+    }
+    let rejected = crate::log::take_captured()
+        .into_iter()
+        .filter(|line| line.contains("signed payload rejected"))
+        .count();
+    assert_eq!(rejected, 1);
 }
