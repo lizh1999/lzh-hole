@@ -35,7 +35,10 @@ pub use observation::{
     CandidateHint, CandidateScope, DiscoveryOrigin, DiscoveryUpdate, HintSource, LanScope,
     ObservationId,
 };
-pub use peer_public::{PeerPublic, PendingPublicRequest, PublicAcceptError, PublicExpiry};
+pub use pacing::BudgetUsage;
+pub use peer_public::{
+    PeerPublic, PendingPublicRequest, PublicAcceptError, PublicExpiry, RefreshReason,
+};
 pub use peer_record::{PeerRecordPolicy, PeerRecordReject, ValidatedPeerRecord};
 pub use public::{PublicDiscovery, PublicTransportId};
 pub use record::{

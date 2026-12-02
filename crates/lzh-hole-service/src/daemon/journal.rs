@@ -54,6 +54,11 @@ pub(super) struct LogMemory {
     node_drops: BTreeMap<String, u64>,
     peer_drops: BTreeMap<String, BTreeMap<String, u64>>,
     next_drop_report_ms: Option<u64>,
+    /// Raw local NAT mapping verdict, its flips since the last summary and
+    /// when the next summary is due.
+    nat_verdict: Option<&'static str>,
+    nat_flips: u64,
+    next_nat_report_ms: u64,
 }
 
 impl LogMemory {
@@ -98,6 +103,29 @@ impl LogMemory {
 
     pub(super) fn forget_transport(&mut self, transport: u64) {
         self.stun.remove(&transport);
+    }
+
+    /// Track the raw local mapping verdict. Returns a line to log: the first
+    /// verdict at once, then at most one flip summary per
+    /// [`REPEAT_INTERVAL_MS`], and nothing while it is stable.
+    pub(super) fn nat_verdict(&mut self, verdict: &'static str, now_ms: u64) -> Option<String> {
+        let Some(previous) = self.nat_verdict.replace(verdict) else {
+            self.next_nat_report_ms = now_ms.saturating_add(REPEAT_INTERVAL_MS);
+            return Some(format!("local NAT mapping verdict {verdict}"));
+        };
+        if previous != verdict {
+            self.nat_flips = self.nat_flips.saturating_add(1);
+        }
+        if self.nat_flips == 0 || now_ms < self.next_nat_report_ms {
+            return None;
+        }
+        let flips = std::mem::take(&mut self.nat_flips);
+        self.next_nat_report_ms = now_ms.saturating_add(REPEAT_INTERVAL_MS);
+        Some(format!(
+            "local NAT mapping verdict changed {flips} time(s) in the last {} min, now {verdict}; \
+             only a known verdict that holds is re-advertised",
+            REPEAT_INTERVAL_MS / 60_000
+        ))
     }
 }
 

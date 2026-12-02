@@ -18,6 +18,27 @@ use super::peer::NodeFacts;
 use super::status::component;
 use super::*;
 
+/// ` (ntfy budget 57/128 in 24h, this peer 40)`, or nothing without an actor.
+fn budget_note(
+    handle: Option<&lzh_hole_discovery::NtfyHandle>,
+    relationship: RelationshipId,
+) -> String {
+    let Some(handle) = handle else {
+        return String::new();
+    };
+    let usage = handle.budget_usage();
+    format!(
+        " (ntfy budget {}/{} in 24h, this peer {} since start)",
+        usage.used,
+        usage.maximum,
+        usage
+            .per_relationship
+            .get(&relationship)
+            .copied()
+            .unwrap_or(0)
+    )
+}
+
 #[derive(Debug)]
 pub(super) struct NtfyBlock {
     pub(super) detail: String,
@@ -84,6 +105,11 @@ impl Daemon {
             .into_iter()
             .map(|mapping| (mapping.transport as PublicTransportId, mapping.endpoint))
             .collect::<Vec<_>>();
+        if !mappings.is_empty()
+            && let Some(line) = self.journal.nat_verdict(self.local_mapping().as_str(), now)
+        {
+            log::info!("{line}");
+        }
         for id in self.peer_order.clone() {
             let flags = self.record_flags_for(id);
             if flags & lzh_hole_discovery::record::FLAG_PUNCH_OFFER == 0
@@ -99,6 +125,17 @@ impl Daemon {
                 if let Some(handle) = &self.ntfy_handle {
                     handle.cancel_request(id, request);
                 }
+            }
+            if let Some(reason) = peer.public.take_refresh_reason() {
+                let when = match peer.public.request_delay_ms(now) {
+                    Some(0) => "a request is due now".to_owned(),
+                    Some(ms) => format!("next request in {}s", ms.div_ceil(1000)),
+                    None => "after the request in flight".to_owned(),
+                };
+                log::info!(
+                    "peer {}: coordination refresh ({reason}); {when}",
+                    peer.label()
+                );
             }
         }
     }
@@ -436,8 +473,9 @@ impl Daemon {
                     return;
                 };
                 log::info!(
-                    "peer {}: ntfy subscribed (cached_replay={cached_replay})",
-                    peer.label()
+                    "peer {}: ntfy subscribed (cached_replay={cached_replay}){}",
+                    peer.label(),
+                    budget_note(self.ntfy_handle.as_ref(), relationship)
                 );
                 peer.ntfy.subscribed = true;
                 peer.ntfy.clear_block();
@@ -473,8 +511,9 @@ impl Daemon {
                     self.record_drop("unknown_relationship_event", 1);
                     return;
                 };
+                let budget = budget_note(self.ntfy_handle.as_ref(), relationship);
                 log::info!(
-                    "peer {}: ntfy published signed {kind:?} {request_id}",
+                    "peer {}: ntfy published signed {kind:?} {request_id}{budget}",
                     peer.label()
                 );
                 peer.ntfy.clear_block();
@@ -485,7 +524,8 @@ impl Daemon {
                     peer.ntfy.status.last_change_unix_ms = Some(now);
                 }
                 peer.ntfy.status.detail = Some(format!(
-                    "ntfy HTTP 200 for {kind:?}/{request_id}; not peer receipt, presence or UDP health"
+                    "ntfy HTTP 200 for {kind:?}/{request_id}{budget}; not peer receipt, presence or \
+                     UDP health"
                 ));
             }
             NtfyEvent::PublishFailed {
@@ -674,6 +714,30 @@ impl Daemon {
                     peer.ntfy.status = status;
                     return;
                 }
+                let punch_window = self.punch_offer_relationship() == Some(relationship);
+                let Some(peer) = self.peers.get_mut(&relationship) else {
+                    return;
+                };
+                if !peer.public.reply_allowed(monotonic, punch_window) {
+                    let label = peer.label();
+                    peer.ntfy.write_detail(
+                        "live request verified; its candidates are used, but no reply is \
+                         published: this relationship replied less than 5 minutes ago"
+                            .to_owned(),
+                    );
+                    if let Some(folded) = self.journal.repeated(
+                        &format!("reply-paced:{label}"),
+                        "reply paced",
+                        monotonic,
+                    ) {
+                        log::info!(
+                            "peer {label}: reply to {request_id} skipped, replied less than 5 \
+                             minutes ago{}",
+                            journal::folded_suffix(folded)
+                        );
+                    }
+                    return;
+                }
                 let facts = NodeFacts {
                     ntfy_handle: self.ntfy_handle.as_ref(),
                     engines: self.engines.as_ref(),
@@ -699,8 +763,9 @@ impl Daemon {
                 let Some(peer) = self.peers.get_mut(&relationship) else {
                     return;
                 };
-                if let Err(error) = facts.queue_payload(peer, MessageKind::Reply, request_id) {
-                    peer.ntfy.write_detail(error);
+                match facts.queue_payload(peer, MessageKind::Reply, request_id) {
+                    Ok(_) => peer.public.reply_queued(facts.monotonic_ms),
+                    Err(error) => peer.ntfy.write_detail(error),
                 }
             }
             ExchangeAction::ReplyMatched(request_id) => {
@@ -719,6 +784,21 @@ impl Daemon {
     pub(super) fn maybe_queue_requests(&mut self) {
         if !self.network_enabled {
             return;
+        }
+        let now = now_unix_ms();
+        let healthy: Vec<RelationshipId> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| {
+                peer.engine_snapshot(self.engines.as_ref(), now)
+                    .is_some_and(|snapshot| snapshot.currently_healthy)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in healthy {
+            if let Some(peer) = self.peers.get_mut(&id) {
+                peer.public.note_healthy();
+            }
         }
         for id in self.peer_order.clone() {
             self.maybe_queue_request_for(id);

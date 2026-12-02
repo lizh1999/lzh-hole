@@ -524,6 +524,15 @@ pub enum NtfyError {
         /// Safe error text.
         detail: String,
     },
+    /// The connection (TCP, TLS or reqwest's own name lookup) failed before
+    /// any request byte was written, so the server cannot have seen it.
+    #[error("ntfy {operation}: connection failed before the request was sent: {detail}")]
+    Connect {
+        /// Operation kind.
+        operation: NtfyOperation,
+        /// Safe error text.
+        detail: String,
+    },
     /// Waiting for response headers exceeded its bound.
     #[error("ntfy {operation} timed out")]
     Timeout {
@@ -587,6 +596,17 @@ pub enum NtfyError {
     /// The rolling operation budget was exhausted; no further operation is attempted.
     #[error("ntfy rolling 24 hour operation budget of {0} exhausted")]
     DailyBudgetExhausted(u32),
+    /// Host operations remain, but they are reserved for subscriptions or for
+    /// other relationships. Only this relationship and operation kind wait.
+    #[error(
+        "ntfy rolling 24 hour budget share of this relationship is spent; the rest is reserved \
+         for subscriptions and other relationships (next admission in {}s)",
+        .retry_after.as_secs()
+    )]
+    BudgetShareExhausted {
+        /// Earliest admission of the same request if nothing else were spent.
+        retry_after: Duration,
+    },
     /// A hostile/extreme delay cannot be represented safely; do not retry early.
     #[error("ntfy retry delay is not representable; refusing an early retry")]
     ScheduleOverflow,
@@ -602,6 +622,7 @@ impl NtfyError {
     pub(crate) fn operation(&self) -> NtfyOperation {
         match self {
             NtfyError::Http { operation, .. }
+            | NtfyError::Connect { operation, .. }
             | NtfyError::Timeout { operation }
             | NtfyError::FakeIp { operation, .. }
             | NtfyError::HttpStatus { operation, .. } => *operation,
@@ -617,6 +638,13 @@ impl NtfyError {
             NtfyError::HttpStatus { retry_after, .. } => *retry_after,
             _ => None,
         }
+    }
+
+    /// Whether this failure proves the HTTP request never left this host, so
+    /// its reserved budget operation may be returned. A timeout, a status or
+    /// anything after the connection was established never qualifies.
+    pub(crate) fn sent_nothing(&self) -> bool {
+        matches!(self, NtfyError::Connect { .. })
     }
 }
 /// Non-async enqueue failure, suitable for a UDP-owning daemon loop.
@@ -744,6 +772,12 @@ fn check_remote_addr(
 }
 
 fn http_error(operation: NtfyOperation, error: reqwest::Error) -> NtfyError {
+    if error.is_connect() {
+        return NtfyError::Connect {
+            operation,
+            detail: describe_error(&error),
+        };
+    }
     NtfyError::Http {
         operation,
         detail: describe_error(&error),

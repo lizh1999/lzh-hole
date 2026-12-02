@@ -764,7 +764,10 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
 
     let mut state = ActorState::new(&transport.config, 8, Instant::now());
     state.budget = OperationBudget::new(1);
-    state.budget.reserve(Instant::now()).unwrap();
+    state
+        .budget
+        .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+        .unwrap();
     transport.drain_commands(&mut state).await.unwrap();
     state
         .scheduler
@@ -881,7 +884,11 @@ async fn pacing_and_original_reason_survive_actor_recreation_and_smaller_idle_de
         .restore_pacing(&mut restored_gate, &mut restored_budget)
         .await
         .unwrap();
-    assert!(restored_budget.reserve(Instant::now()).is_err());
+    assert!(
+        restored_budget
+            .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+            .is_err()
+    );
     assert!(restored_gate.remaining(Instant::now()).unwrap() > Duration::from_secs(3500));
     let event = events.recv().await.unwrap();
     assert!(matches!(
@@ -936,7 +943,11 @@ async fn missing_snapshot_applies_only_a_persistent_host_cooldown_without_fake_h
     let remaining = gate.remaining(Instant::now()).unwrap();
     assert!(remaining > Duration::from_secs(29));
     assert!(remaining <= MIN_HOST_INTERVAL);
-    assert!(budget.reserve(Instant::now()).is_ok());
+    assert!(
+        budget
+            .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+            .is_ok()
+    );
     assert!(events.try_recv().is_err());
 
     let (mut second, _handle, mut events) =
@@ -950,7 +961,11 @@ async fn missing_snapshot_applies_only_a_persistent_host_cooldown_without_fake_h
     let restored = restored_gate.remaining(Instant::now()).unwrap();
     assert!(restored <= remaining);
     assert!(restored > Duration::from_secs(28));
-    assert!(restored_budget.reserve(Instant::now()).is_ok());
+    assert!(
+        restored_budget
+            .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+            .is_ok()
+    );
     assert!(events.try_recv().is_err());
 }
 
@@ -1097,7 +1112,10 @@ fn one_rolling_budget_caps_every_topic_together() {
     while now < start + Duration::from_secs(48 * 60 * 60) {
         match next_host_operation(&scheduler, &gate, &[], None, now).unwrap() {
             NextOperation::Subscribe(relationship) => {
-                if budget.reserve(now).is_err() {
+                if budget
+                    .reserve(now, Some(relationship), NtfyOperation::Subscribe)
+                    .is_err()
+                {
                     break;
                 }
                 reserved += 1;
@@ -1346,7 +1364,7 @@ async fn a_failed_preflight_resolve_reserves_nothing_and_keeps_the_backoff_flat(
 }
 
 #[tokio::test]
-async fn a_successful_preflight_resolve_reserves_the_operation_as_before() {
+async fn a_successful_preflight_reserves_durably_and_a_connect_failure_refunds_it() {
     let relationship = relationship(1);
     let store = SharedPacingStore::default();
     // The injected resolver answers, and the transport's own address guard then
@@ -1368,21 +1386,25 @@ async fn a_successful_preflight_resolve_reserves_the_operation_as_before() {
         .await
         .unwrap();
 
-    assert_eq!(reserved_operations(&state), 1);
+    // The connection never opened, so the request provably never left this
+    // host: the reservation is returned, but its gate turn and the escalated
+    // backoff stay, so a dead network still cannot spin.
+    assert_eq!(reserved_operations(&state), 0);
     assert!(
         state.gate.remaining(Instant::now()).unwrap() > Duration::from_secs(29),
         "a reserved operation still takes its turn on the shared gate"
     );
     let saves = store.saves();
-    assert_eq!(saves.len(), 1, "one snapshot per HTTP attempt");
-    let snapshot: serde_json::Value = serde_json::from_slice(&saves[0]).unwrap();
-    assert_eq!(
+    assert_eq!(saves.len(), 2, "reserve before HTTP, then the refund");
+    let starts = |bytes: &[u8]| {
+        let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         snapshot["operation_starts_unix_ms"]
             .as_array()
             .unwrap()
-            .len(),
-        1
-    );
+            .len()
+    };
+    assert_eq!(starts(&saves[0]), 1, "persisted before the HTTP attempt");
+    assert_eq!(starts(&saves[1]), 0);
     assert_eq!(state.scheduler.failures(&relationship), Some(1));
 
     let mut refused = false;
@@ -1482,4 +1504,102 @@ async fn a_cancelled_actor_does_not_wait_for_a_preflight_resolve() {
         transport.preflight_resolve(NtfyOperation::Subscribe).await,
         Err(NtfyError::Cancelled)
     ));
+}
+
+#[tokio::test]
+async fn a_relationship_share_refusal_never_blocks_the_host_or_another_relationship() {
+    let store = SharedPacingStore::default();
+    let (mut transport, handle, mut events) =
+        NtfyTransport::channel_with_pacing_store(multi_config(2), 256, Box::new(store.clone()))
+            .unwrap();
+    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let (noisy, quiet) = (relationship(1), relationship(2));
+    let mut spent = 0;
+    let refusal = loop {
+        state.gate = HostGate::default();
+        match transport
+            .reserve_operation(
+                &mut state.gate,
+                &mut state.budget,
+                NtfyOperation::Publish,
+                Some(noisy),
+            )
+            .await
+        {
+            Ok(_) => spent += 1,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(spent, 104);
+    assert!(matches!(refusal, NtfyError::BudgetShareExhausted { .. }));
+    assert!(
+        state.gate.remaining(Instant::now()).unwrap() <= MIN_HOST_INTERVAL,
+        "a share refusal must not defer the host gate"
+    );
+    let last: serde_json::Value = serde_json::from_slice(&store.saves().pop().unwrap()).unwrap();
+    assert!(last["reason"].is_null(), "nothing host-level is persisted");
+    let mut scoped = false;
+    while let Ok(event) = events.try_recv() {
+        if let NtfyEvent::Error {
+            relationship,
+            retry_after,
+            ..
+        } = event
+        {
+            scoped = relationship == Some(noisy) && retry_after.is_some();
+        }
+    }
+    assert!(
+        scoped,
+        "the refusal is reported against the noisy relationship"
+    );
+    state.gate = HostGate::default();
+    transport
+        .reserve_operation(
+            &mut state.gate,
+            &mut state.budget,
+            NtfyOperation::Publish,
+            Some(quiet),
+        )
+        .await
+        .unwrap();
+    let usage = handle.budget_usage();
+    assert_eq!(usage.used, 105);
+    assert_eq!(usage.per_relationship[&noisy], 104);
+    assert_eq!(usage.per_relationship[&quiet], 1);
+}
+
+#[tokio::test]
+async fn a_post_whose_connection_is_refused_returns_its_reservation() {
+    let port = {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let store = SharedPacingStore::default();
+    let (mut transport, handle, mut events) = NtfyTransport::channel_with_pacing_store(
+        test_config().with_loopback_publish_url(port),
+        4,
+        Box::new(store.clone()),
+    )
+    .unwrap();
+    handle.try_publish(relationship(1), signed()).unwrap();
+    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    transport.drain_commands(&mut state).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        transport.run_publish(&mut state, relationship(1)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reserved_operations(&state), 0);
+    assert_eq!(store.saves().len(), 2, "reserved durably, then refunded");
+    let mut failed = false;
+    while let Ok(event) = events.try_recv() {
+        if let NtfyEvent::PublishFailed { detail, .. } = event {
+            assert!(detail.contains("before the request was sent"), "{detail}");
+            failed = true;
+        }
+    }
+    assert!(failed, "the payload is still consumed and reported");
 }

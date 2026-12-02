@@ -189,8 +189,14 @@ async fn discarded_publications_clear_only_the_matching_current_request() {
     let peer = peer_of_mut(&mut daemon);
     peer.exchange.register_request(old).unwrap();
     assert!(peer.public.request_started(old, now + 600_000, now, mono));
-    // Mapping/flag refresh revokes the old local and actor correlation.
-    daemon.refresh_public_requests();
+    // An urgent refresh (here: this relationship's punch window opening)
+    // revokes the old correlation, exactly as refresh_public_requests does.
+    let revoked = peer
+        .public
+        .request_refresh_needed(mono, &[], lzh_hole_discovery::record::FLAG_PUNCH_OFFER)
+        .unwrap();
+    assert_eq!(revoked, old);
+    assert!(peer.exchange.cancel_request(revoked));
     assert!(peer_of(&daemon).public.pending_request().is_none());
     let peer = peer_of_mut(&mut daemon);
     assert!(!peer.exchange.cancel_request(old));
@@ -1318,4 +1324,136 @@ async fn the_run_log_reports_transitions_once_and_echoes_never() {
         .filter(|line| line.contains("signed payload rejected"))
         .count();
     assert_eq!(rejected, 1);
+}
+
+/// Answer one STUN probe on `transport` with `port`, observed at `at`.
+fn answer_stun(daemon: &mut Daemon, transport: u64, txn: u8, port: u16, at: u64) {
+    use lzh_hole_discovery::stun::{ATTR_MAPPED_ADDRESS, MAGIC_COOKIE, MSG_BINDING_SUCCESS};
+    let effect = daemon
+        .public
+        .start_stun(transport, [txn; 12], at)
+        .unwrap()
+        .unwrap();
+    let mut reply = Vec::new();
+    reply.extend_from_slice(&MSG_BINDING_SUCCESS.to_be_bytes());
+    reply.extend_from_slice(&12u16.to_be_bytes());
+    reply.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    reply.extend_from_slice(&effect.transaction);
+    reply.extend_from_slice(&ATTR_MAPPED_ADDRESS.to_be_bytes());
+    reply.extend_from_slice(&8u16.to_be_bytes());
+    reply.extend_from_slice(&[0, 1]);
+    reply.extend_from_slice(&port.to_be_bytes());
+    reply.extend_from_slice(&[210, 22, 105, 194]);
+    daemon
+        .public
+        .receive_stun(transport, effect.server, &reply, at)
+        .unwrap()
+        .unwrap();
+}
+
+fn two_stun_servers() -> Vec<std::net::SocketAddrV4> {
+    vec![
+        "1.1.1.1:3478".parse().unwrap(),
+        "1.0.0.1:3478".parse().unwrap(),
+    ]
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_flapping_nat_verdict_never_triggers_another_request() {
+    let (_temp, mut daemon) = offline_daemon();
+    let id = RequestId::from_hex("0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a").unwrap();
+    let base = daemon.monotonic_ms();
+    daemon.public.add_transport(2, two_stun_servers(), base);
+    let exchange = |daemon: &mut Daemon| {
+        let now = now_unix_ms();
+        let mono = daemon.monotonic_ms();
+        let peer = peer_of_mut(daemon);
+        assert!(
+            peer.public
+                .request_started(id, now + MAX_LIFETIME_MS, now, mono)
+        );
+        peer.public.request_matched(id, mono);
+    };
+
+    // One server: a mapping, but no verdict yet. Then the second server shows
+    // an endpoint-dependent mapping: the first classification is published.
+    answer_stun(&mut daemon, 2, 1, 51_000, base);
+    daemon.refresh_public_requests();
+    exchange(&mut daemon);
+    answer_stun(&mut daemon, 2, 2, 51_001, base + 5_000);
+    daemon.refresh_public_requests();
+    assert!(peer_of(&daemon).public.request_due(daemon.monotonic_ms()));
+    exchange(&mut daemon);
+
+    // Now one server answers late each time, so the raw verdict keeps falling
+    // back to unknown and returning to edm, on every housekeeping tick.
+    for round in 0..20u64 {
+        let at = base + 130_000 + round * 70_000;
+        answer_stun(&mut daemon, 2, 3 + round as u8 * 2, 51_000, at);
+        assert_eq!(
+            daemon.local_mapping(),
+            lzh_hole_discovery::MappingBehavior::Unknown
+        );
+        daemon.refresh_public_requests();
+        answer_stun(&mut daemon, 2, 4 + round as u8 * 2, 51_001, at + 5_000);
+        assert_eq!(
+            daemon.local_mapping(),
+            lzh_hole_discovery::MappingBehavior::EndpointDependent
+        );
+        daemon.refresh_public_requests();
+    }
+    let mono = daemon.monotonic_ms();
+    let peer = peer_of(&daemon);
+    assert!(peer.public.pending_request().is_none());
+    assert!(
+        !peer.public.request_due(mono + 89 * 60_000),
+        "the second exchange's 90 minute refresh must stand"
+    );
+    assert!(peer.public.request_due(mono + 91 * 60_000));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_second_live_request_within_five_minutes_gets_no_reply() {
+    let (_temp, mut daemon) = offline_daemon();
+    let rel = only(&daemon);
+    let topics = std::collections::BTreeMap::from([(rel, "topic-reply-pacing".to_owned())]);
+    let (_actor, handle, _events) = lzh_hole_discovery::NtfyTransport::channel(
+        lzh_hole_discovery::NtfyConfig::multi("https://example.com", &topics).unwrap(),
+        8,
+    )
+    .unwrap();
+    daemon.ntfy_handle = Some(handle);
+    let base = daemon.monotonic_ms();
+    daemon.public.add_transport(2, two_stun_servers(), base);
+    answer_stun(&mut daemon, 2, 1, 51_000, base);
+
+    let mut sequences = Vec::new();
+    for hex in [
+        "31313131313131313131313131313131",
+        "32323232323232323232323232323232",
+    ] {
+        let id = RequestId::from_hex(hex).unwrap();
+        let record = contact_record_for(rel, peer_key(), self_key());
+        let payload =
+            SignedPayload::sign(MessageKind::Request, id, &record, &peer_signing_key()).unwrap();
+        daemon
+            .handle_signed_payload(rel, payload, Delivery::Live, "request")
+            .await;
+        sequences.push(daemon.state.load_sequence(rel).unwrap());
+    }
+    assert!(sequences[0] > 0, "the first live request is answered");
+    assert_eq!(
+        sequences[1], sequences[0],
+        "the second one, seconds later, reserves no sequence and queues no reply"
+    );
+    let detail = peer_of(&daemon)
+        .ntfy
+        .status
+        .detail
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        detail.contains("replied less than 5 minutes ago"),
+        "{detail}"
+    );
 }

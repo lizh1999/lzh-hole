@@ -422,14 +422,11 @@ fn commit_failure_leaks_no_update_and_leaves_candidates_untouched() {
 }
 
 /// A NAT rebinding must refresh a relationship exactly once, and an unchanged
-/// node must never re-publish on a timer tick.
-///
-/// This is the behaviour that was lost when the node-level STUN state and the
-/// per-relationship request state were split: the node knows the mappings, the
-/// relationship remembers what it last advertised, and only the pair of them
-/// can tell a real rebinding from an idle tick.
+/// node must never re-publish on a timer tick. A rebinding is paced: it never
+/// cancels a request in flight and never starts sooner than
+/// REFRESH_MIN_INTERVAL_MS after the previous request.
 #[test]
-fn a_node_mapping_change_refreshes_once_and_an_unchanged_node_never_does() {
+fn a_node_mapping_change_refreshes_once_paced_and_an_unchanged_node_never_does() {
     let mut peer = PeerPublic::new();
     let first = vec![(1u64, endpoint(40_001))];
     let rebound = vec![(1u64, endpoint(40_002))];
@@ -437,6 +434,10 @@ fn a_node_mapping_change_refreshes_once_and_an_unchanged_node_never_does() {
     // Seeing a mapping for the first time makes a request due.
     assert_eq!(peer.request_refresh_needed(10, &first, 0), None);
     assert!(peer.request_due(10));
+    assert!(matches!(
+        peer.take_refresh_reason(),
+        Some(RefreshReason::NewEndpoints(_))
+    ));
 
     let id = RequestId::from_bytes([3; 16]);
     assert!(peer.request_started(id, NOW + 600_000, NOW, 10));
@@ -444,23 +445,32 @@ fn a_node_mapping_change_refreshes_once_and_an_unchanged_node_never_does() {
     // The same mappings and the same flags never accelerate or cancel anything.
     assert_eq!(peer.request_refresh_needed(11, &first, 0), None);
     assert_eq!(peer.pending_request().unwrap().id, id);
-    assert!(!peer.request_due(11));
+    assert!(peer.take_refresh_reason().is_none());
 
-    // A rebinding on the same transport cancels the in-flight request and
-    // makes a fresh one due at once: the record already published advertises an
-    // endpoint this node no longer owns.
-    assert_eq!(peer.request_refresh_needed(12, &rebound, 0), Some(id));
-    assert_eq!(peer.pending_request(), None);
-    assert!(peer.request_due(12));
+    // A rebinding while the request is in flight keeps that correlation and
+    // asks for a paced refresh once it completes.
+    assert_eq!(peer.request_refresh_needed(12, &rebound, 0), None);
+    assert_eq!(peer.pending_request().unwrap().id, id);
+    assert!(peer.take_refresh_reason().is_some());
+    peer.request_matched(id, 20);
+    assert!(!peer.request_due(10 + REFRESH_MIN_INTERVAL_MS - 1));
+    assert!(peer.request_due(10 + REFRESH_MIN_INTERVAL_MS));
 
-    // A second transport appearing is a change too.
-    assert!(peer.request_started(id, NOW + 600_000, NOW, 12));
+    // An idle rebinding is paced from the previous request start as well.
+    assert!(peer.request_started(id, NOW + 600_000, NOW, 1_000_000));
+    peer.request_matched(id, 1_000_001);
     let two = vec![(1u64, endpoint(40_002)), (2u64, endpoint(40_003))];
-    assert_eq!(peer.request_refresh_needed(13, &two, 0), Some(id));
+    assert_eq!(peer.request_refresh_needed(1_000_002, &two, 0), None);
+    assert!(!peer.request_due(1_000_000 + REFRESH_MIN_INTERVAL_MS - 1));
+    assert!(peer.request_due(1_000_000 + REFRESH_MIN_INTERVAL_MS));
 
     // Re-presenting the identical set changes nothing, whatever the clock says.
-    assert_eq!(peer.request_refresh_needed(14, &two, 0), None);
     assert_eq!(peer.request_refresh_needed(90_000_000, &two, 0), None);
+    assert!(
+        peer.take_refresh_reason().is_some(),
+        "only the earlier change"
+    );
+    assert!(peer.take_refresh_reason().is_none());
 }
 
 /// A mapping change in one relationship must not be able to cancel another
@@ -479,11 +489,153 @@ fn one_relationships_mapping_refresh_does_not_cancel_another() {
     assert!(a.request_started(id_a, NOW + 600_000, NOW, 10));
     assert!(b.request_started(id_b, NOW + 600_000, NOW, 10));
 
-    // Only A is told about the rebinding; B keeps its own correlation and its
-    // own advertised set, so a caller that refreshes one relationship at a time
-    // cannot silently cancel another.
-    assert_eq!(a.request_refresh_needed(11, &rebound, 0), Some(id_a));
+    // Only A is told about the rebinding and a punch window; B keeps its own
+    // correlation and its own advertised set.
+    a.request_refresh_needed(11, &rebound, 0);
+    assert_eq!(
+        a.request_refresh_needed(12, &rebound, crate::record::FLAG_PUNCH_OFFER),
+        Some(id_a)
+    );
     assert_eq!(b.pending_request().unwrap().id, id_b);
-    assert_eq!(b.request_refresh_needed(11, &mappings, 0), None);
+    assert_eq!(b.request_refresh_needed(12, &mappings, 0), None);
     assert_eq!(b.pending_request().unwrap().id, id_b);
+}
+
+#[test]
+fn a_mapping_that_times_out_and_returns_or_changes_transport_is_not_news() {
+    let mut peer = PeerPublic::new();
+    let mapped = vec![(1u64, endpoint(40_001))];
+    peer.request_refresh_needed(10, &mapped, 0);
+    peer.take_refresh_reason();
+    let id = RequestId::from_bytes([4; 16]);
+    assert!(peer.request_started(id, NOW + 600_000, NOW, 10));
+    peer.request_matched(id, 11);
+    let next = peer.request_delay_ms(11).unwrap();
+    // STUN timed out long enough for the mapping TTL, then answered again.
+    assert_eq!(peer.request_refresh_needed(200_000, &[], 0), None);
+    assert_eq!(peer.request_refresh_needed(205_000, &mapped, 0), None);
+    // The same endpoint behind a replacement socket.
+    assert_eq!(
+        peer.request_refresh_needed(210_000, &[(7u64, endpoint(40_001))], 0),
+        None
+    );
+    assert!(peer.take_refresh_reason().is_none());
+    assert_eq!(peer.request_delay_ms(11), Some(next));
+}
+
+#[test]
+fn verdict_noise_is_ignored_and_only_a_held_known_change_refreshes() {
+    use crate::record::{FLAG_MAPPING_EDM, FLAG_MAPPING_UNKNOWN};
+    let mut peer = PeerPublic::new();
+    let mapped = vec![(1u64, endpoint(40_001))];
+    peer.request_refresh_needed(0, &mapped, FLAG_MAPPING_UNKNOWN);
+    peer.take_refresh_reason();
+    let id = RequestId::from_bytes([5; 16]);
+    assert!(peer.request_started(id, NOW + 600_000, NOW, 0));
+    // First classification is urgent and cancels the unknown request.
+    assert_eq!(
+        peer.request_refresh_needed(5_000, &mapped, FLAG_MAPPING_EDM),
+        Some(id)
+    );
+    assert!(peer.request_due(5_000));
+    assert!(peer.request_started(id, NOW + 600_000, NOW, 5_000));
+    peer.request_matched(id, 6_000);
+    peer.take_refresh_reason();
+
+    // One STUN server going quiet flips the raw verdict back and forth.
+    for second in 0..600u64 {
+        let flags = if second % 2 == 0 {
+            FLAG_MAPPING_UNKNOWN
+        } else {
+            FLAG_MAPPING_EDM
+        };
+        assert_eq!(
+            peer.request_refresh_needed(10_000 + second * 1_000, &mapped, flags),
+            None
+        );
+    }
+    // A short edm -> eim -> edm excursion is noise too.
+    peer.request_refresh_needed(700_000, &mapped, 0);
+    peer.request_refresh_needed(700_000 + MAPPING_VERDICT_STABLE_MS - 1, &mapped, 0);
+    peer.request_refresh_needed(
+        700_000 + MAPPING_VERDICT_STABLE_MS,
+        &mapped,
+        FLAG_MAPPING_EDM,
+    );
+    peer.request_refresh_needed(800_000 + MAPPING_VERDICT_STABLE_MS, &mapped, 0);
+    assert!(peer.take_refresh_reason().is_none());
+    assert!(!peer.request_due(1_000_000));
+
+    // An eim verdict that holds is a real change, paced like any other.
+    let held = 800_000 + 2 * MAPPING_VERDICT_STABLE_MS;
+    peer.request_refresh_needed(held, &mapped, 0);
+    assert_eq!(
+        peer.take_refresh_reason(),
+        Some(RefreshReason::MappingVerdict {
+            from: FLAG_MAPPING_EDM,
+            to: 0
+        })
+    );
+    assert!(peer.request_due(held.max(5_000 + REFRESH_MIN_INTERVAL_MS)));
+}
+
+#[test]
+fn a_closing_punch_window_and_a_failure_backoff_never_trigger_a_request() {
+    use crate::record::FLAG_PUNCH_OFFER;
+    let mut peer = PeerPublic::new();
+    let mapped = vec![(1u64, endpoint(40_001))];
+    peer.request_refresh_needed(0, &mapped, 0);
+    let id = RequestId::from_bytes([6; 16]);
+    assert!(peer.request_started(id, NOW + 600_000, NOW, 0));
+    peer.request_matched(id, 1);
+    assert_eq!(
+        peer.request_refresh_needed(10, &mapped, FLAG_PUNCH_OFFER),
+        None
+    );
+    assert!(peer.request_due(10), "an opening window is urgent");
+    assert!(peer.request_started(id, NOW + 600_000, NOW, 10));
+    peer.request_matched(id, 11);
+    peer.take_refresh_reason();
+    assert_eq!(peer.request_refresh_needed(40_000, &mapped, 0), None);
+    assert!(peer.take_refresh_reason().is_none(), "closing is not news");
+    assert!(!peer.request_due(40_000));
+
+    // A failed publish backs off; a rebinding must not shorten that.
+    peer.request_queue_failed(50_000);
+    peer.request_queue_failed(50_000);
+    let backoff = peer.request_delay_ms(50_000).unwrap();
+    assert_eq!(backoff, 60_000);
+    peer.request_refresh_needed(50_001, &[(1u64, endpoint(40_009))], 0);
+    assert!(peer.take_refresh_reason().is_some());
+    assert_eq!(peer.request_delay_ms(50_000), Some(backoff));
+}
+
+#[test]
+fn exchanges_that_leave_the_path_down_back_off_to_four_hours_until_healthy() {
+    let mut peer = PeerPublic::new();
+    let id = RequestId::from_bytes([7; 16]);
+    let mut now = 0;
+    for expected_minutes in [45u64, 90, 180, 240, 240] {
+        assert!(peer.request_due(now));
+        assert!(peer.request_started(id, NOW + 600_000, NOW, now));
+        peer.request_matched(id, now);
+        assert_eq!(peer.request_delay_ms(now), Some(expected_minutes * 60_000));
+        now += expected_minutes * 60_000;
+    }
+    peer.note_healthy();
+    assert!(peer.request_started(id, NOW + 600_000, NOW, now));
+    peer.request_matched(id, now);
+    assert_eq!(peer.request_delay_ms(now), Some(45 * 60_000));
+}
+
+#[test]
+fn replies_are_paced_per_relationship_except_inside_a_punch_window() {
+    let mut peer = PeerPublic::new();
+    assert!(peer.reply_allowed(0, false));
+    peer.reply_queued(0);
+    assert!(!peer.reply_allowed(REPLY_MIN_INTERVAL_MS - 1, false));
+    assert!(peer.reply_allowed(REPLY_MIN_INTERVAL_MS - 1, true));
+    assert!(peer.reply_allowed(REPLY_MIN_INTERVAL_MS, false));
+    let other = PeerPublic::new();
+    assert!(other.reply_allowed(1, false), "pacing is per relationship");
 }

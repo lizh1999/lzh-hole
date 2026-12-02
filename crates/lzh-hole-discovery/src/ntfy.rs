@@ -18,8 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::message::{MessageKind, RequestId, SignedPayload};
 use crate::pacing::{
-    HostGate, MIN_HOST_INTERVAL, MISSING_RETRY_AFTER_BACKOFF, OPERATION_WINDOW, OperationBudget,
-    PacingSnapshot, reconnect_delay,
+    BudgetRefusal, BudgetUsage, HostGate, MIN_HOST_INTERVAL, MISSING_RETRY_AFTER_BACKOFF,
+    OPERATION_WINDOW, OperationBudget, PacingSnapshot, reconnect_delay,
 };
 use crate::transport::{
     MAX_NTFY_TOPICS, NtfyError, NtfyEvent, NtfyOperation, TryPublishError, build_client,
@@ -461,11 +461,18 @@ pub struct NtfyHandle {
     served: Arc<BTreeMap<RelationshipId, String>>,
     requests: Arc<Mutex<BTreeMap<RelationshipId, RequestPublication>>>,
     offers: Arc<Mutex<BTreeMap<RelationshipId, CancellationToken>>>,
+    usage: Arc<Mutex<BudgetUsage>>,
     changed: Arc<Notify>,
     cancel: CancellationToken,
 }
 
 impl NtfyHandle {
+    /// The rolling operation window as of the actor's latest reservation,
+    /// refund or restore. Diagnostic only; the actor alone enforces it.
+    pub fn budget_usage(&self) -> BudgetUsage {
+        self.usage.lock().expect("usage lock poisoned").clone()
+    }
+
     /// Queue one already-signed payload for one relationship's topic.
     ///
     /// Refuses a relationship this actor does not serve. Never waits for HTTP
@@ -624,7 +631,8 @@ impl ActorState {
     fn new(config: &NtfyConfig, capacity: usize, now: Instant) -> Self {
         Self {
             gate: HostGate::default(),
-            budget: OperationBudget::new(config.operation_budget),
+            budget: OperationBudget::new(config.operation_budget)
+                .with_relationships(config.relationships()),
             scheduler: Scheduler::new(config.relationships(), now),
             pending: VecDeque::new(),
             readers: BTreeMap::new(),
@@ -670,6 +678,7 @@ pub struct NtfyTransport {
     cancel: CancellationToken,
     pacing_store: Option<Box<dyn NtfyPacingStore>>,
     pacing_reason: Option<String>,
+    usage: Arc<Mutex<BudgetUsage>>,
     capacity: usize,
 }
 
@@ -710,11 +719,16 @@ impl NtfyTransport {
         let (events, event_rx) = mpsc::channel(capacity);
         let cancel = CancellationToken::new();
         let changed = Arc::new(Notify::new());
+        let usage = Arc::new(Mutex::new(BudgetUsage {
+            maximum: config.operation_budget,
+            ..BudgetUsage::default()
+        }));
         let handle = NtfyHandle {
             outgoing: outgoing_tx,
             served: Arc::new(config.topics.clone()),
             requests: Arc::new(Mutex::new(BTreeMap::new())),
             offers: Arc::new(Mutex::new(BTreeMap::new())),
+            usage: usage.clone(),
             changed: changed.clone(),
             cancel: cancel.clone(),
         };
@@ -728,6 +742,7 @@ impl NtfyTransport {
                 cancel,
                 pacing_store,
                 pacing_reason: None,
+                usage,
                 capacity,
             },
             handle,
@@ -973,7 +988,7 @@ impl NtfyTransport {
                     .await;
             }
         }
-        match self
+        let reserved_at = match self
             .reserve_operation(
                 &mut state.gate,
                 &mut state.budget,
@@ -982,7 +997,7 @@ impl NtfyTransport {
             )
             .await
         {
-            Ok(()) => {}
+            Ok(at) => at,
             Err(NtfyError::DailyBudgetExhausted(_)) => {
                 // The gate now carries the rolling-window recovery delay; put the
                 // relationship back to Idle so the scheduler retries it later.
@@ -993,8 +1008,17 @@ impl NtfyTransport {
                 )?;
                 return Ok(());
             }
+            Err(NtfyError::BudgetShareExhausted { retry_after }) => {
+                // Only this relationship waits; the shared gate is untouched.
+                state.scheduler.schedule_reconnect(
+                    relationship,
+                    Instant::now(),
+                    retry_after.max(MIN_HOST_INTERVAL),
+                )?;
+                return Ok(());
+            }
             Err(error) => return Err(error),
-        }
+        };
         state.last = Some(NtfyOperation::Subscribe);
         let subscribe_wall = SystemTime::now();
         let response = match subscribe(&self.client, &self.config, relationship, &self.cancel).await
@@ -1002,6 +1026,10 @@ impl NtfyTransport {
             Ok(response) => response,
             Err(error @ NtfyError::Cancelled) => return Err(error),
             Err(error) => {
+                if error.sent_nothing() {
+                    state.budget.refund(reserved_at);
+                    self.persist_pacing(&state.gate, &state.budget)?;
+                }
                 let now = Instant::now();
                 let failures = state.scheduler.bump_failures(&relationship);
                 state.stop_reader(&relationship);
@@ -1094,7 +1122,7 @@ impl NtfyTransport {
         let Some(payload) = self.admitted_payload(&command).await? else {
             return Ok(());
         };
-        match self
+        let reserved_at = match self
             .reserve_operation(
                 &mut state.gate,
                 &mut state.budget,
@@ -1103,8 +1131,11 @@ impl NtfyTransport {
             )
             .await
         {
-            Ok(()) => {}
-            Err(error @ NtfyError::DailyBudgetExhausted(_)) => {
+            Ok(at) => at,
+            Err(
+                error @ (NtfyError::DailyBudgetExhausted(_)
+                | NtfyError::BudgetShareExhausted { .. }),
+            ) => {
                 return self
                     .emit(NtfyEvent::PublishFailed {
                         relationship,
@@ -1115,7 +1146,7 @@ impl NtfyTransport {
                     .await;
             }
             Err(error) => return Err(error),
-        }
+        };
         state.last = Some(NtfyOperation::Publish);
         // Durable pacing storage can block too. Re-select after that boundary;
         // a reservation is never refunded, even if revocation now prevents HTTP.
@@ -1146,6 +1177,11 @@ impl NtfyTransport {
             }
             Err(error @ NtfyError::Cancelled) => Err(error),
             Err(error) => {
+                if error.sent_nothing() {
+                    // Nothing reached the server, so nothing was spent there.
+                    state.budget.refund(reserved_at);
+                    self.persist_pacing(&state.gate, &state.budget)?;
+                }
                 if let Some(delay) = required_retry_after(&error) {
                     self.defer_pacing(
                         &mut state.gate,
@@ -1245,24 +1281,43 @@ impl NtfyTransport {
         budget: &mut OperationBudget,
         operation: NtfyOperation,
         relationship: Option<RelationshipId>,
-    ) -> Result<(), NtfyError> {
+    ) -> Result<Instant, NtfyError> {
         let now = Instant::now();
-        if let Err(error) = budget.reserve(now) {
-            let retry_after = budget.recovery_delay(now).unwrap_or(OPERATION_WINDOW);
-            self.defer_pacing(gate, budget, retry_after, error.to_string())?;
-            let effective_wait = gate.remaining(Instant::now())?;
-            self.emit(NtfyEvent::Error {
-                relationship,
-                operation,
-                detail: error.to_string(),
-                retry_after: Some(effective_wait),
-            })
-            .await?;
-            return Err(error);
+        match budget.reserve(now, relationship, operation) {
+            Ok(at) => {
+                gate.note_start(now);
+                self.pacing_reason = None;
+                self.persist_pacing(gate, budget)?;
+                Ok(at)
+            }
+            Err(BudgetRefusal::Exhausted) => {
+                let error = NtfyError::DailyBudgetExhausted(budget.maximum());
+                let retry_after = budget.recovery_delay(now).unwrap_or(OPERATION_WINDOW);
+                self.defer_pacing(gate, budget, retry_after, error.to_string())?;
+                let effective_wait = gate.remaining(Instant::now())?;
+                self.emit(NtfyEvent::Error {
+                    relationship,
+                    operation,
+                    detail: error.to_string(),
+                    retry_after: Some(effective_wait),
+                })
+                .await?;
+                Err(error)
+            }
+            Err(BudgetRefusal::Share { retry_after }) => {
+                // Relationship-scoped: neither the host gate nor the durable
+                // snapshot changes, so other relationships keep their rhythm.
+                let error = NtfyError::BudgetShareExhausted { retry_after };
+                self.emit(NtfyEvent::Error {
+                    relationship,
+                    operation,
+                    detail: error.to_string(),
+                    retry_after: Some(retry_after.max(MIN_HOST_INTERVAL)),
+                })
+                .await?;
+                Err(error)
+            }
         }
-        gate.note_start(now);
-        self.pacing_reason = None;
-        self.persist_pacing(gate, budget)
     }
 
     fn defer_pacing(
@@ -1294,6 +1349,7 @@ impl NtfyTransport {
         gate: &HostGate,
         budget: &OperationBudget,
     ) -> Result<(), NtfyError> {
+        *self.usage.lock().expect("usage lock poisoned") = budget.usage(Instant::now());
         let Some(store) = &mut self.pacing_store else {
             return Ok(());
         };
@@ -1337,6 +1393,7 @@ impl NtfyTransport {
                 let now = Instant::now();
                 let wall_now = SystemTime::now();
                 budget.restore(&snapshot.operation_starts_unix_ms, now, wall_now);
+                *self.usage.lock().expect("usage lock poisoned") = budget.usage(now);
                 gate.restore(snapshot.not_before_unix_ms, now, wall_now)?;
                 self.pacing_reason = snapshot.reason;
                 let remaining = gate.remaining(now)?;

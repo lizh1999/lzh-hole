@@ -16,6 +16,7 @@
 //! public HTTP/signaling effects.
 
 use crate::public::PublicTransportId;
+use crate::record::{FLAG_MAPPING_EDM, FLAG_MAPPING_UNKNOWN, FLAG_PUNCH_OFFER};
 use crate::{
     VerifiedPayload,
     message::RequestId,
@@ -26,10 +27,68 @@ use crate::{
 };
 use lzh_hole_types::{Endpoint, PeerRecordState};
 use std::collections::BTreeMap;
+use std::fmt;
 
 const REQUEST_RETRY_MS: u64 = 30_000;
+/// Refresh interval after the first matched exchange that left the path down.
 const REQUEST_REFRESH_MS: u64 = 45 * 60_000;
+/// Longest refresh interval for a relationship that stays down across
+/// exchanges. A real change on either side still refreshes sooner.
+const MAX_REQUEST_REFRESH_MS: u64 = 4 * 60 * 60_000;
 const MAX_REQUEST_RETRY_MS: u64 = 30 * 60_000;
+/// Shortest spacing between request starts caused by a non-urgent refresh.
+pub const REFRESH_MIN_INTERVAL_MS: u64 = 10 * 60_000;
+/// How long a changed, known NAT mapping verdict must hold before it is
+/// re-advertised. Shorter flips are measurement noise of STUN rotation.
+pub const MAPPING_VERDICT_STABLE_MS: u64 = 3 * 60_000;
+/// Shortest spacing between two replies on one relationship, unless this
+/// relationship's own punch window is open.
+pub const REPLY_MIN_INTERVAL_MS: u64 = 5 * 60_000;
+const MAPPING_BITS: u8 = FLAG_MAPPING_EDM | FLAG_MAPPING_UNKNOWN;
+
+/// Why a relationship wants to re-advertise its contact record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshReason {
+    /// Public endpoints this relationship has not advertised yet appeared.
+    NewEndpoints(Vec<Endpoint>),
+    /// The node's mapping verdict was classified for the first time or
+    /// changed and held for [`MAPPING_VERDICT_STABLE_MS`].
+    MappingVerdict { from: u8, to: u8 },
+    /// This relationship's punch window opened.
+    PunchOffer,
+}
+
+fn verdict_name(bits: u8) -> &'static str {
+    if bits & FLAG_MAPPING_EDM != 0 {
+        "edm"
+    } else if bits & FLAG_MAPPING_UNKNOWN != 0 {
+        "unknown"
+    } else {
+        "eim"
+    }
+}
+
+impl fmt::Display for RefreshReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RefreshReason::NewEndpoints(endpoints) => {
+                let list = endpoints
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "new public endpoint(s) {list}")
+            }
+            RefreshReason::MappingVerdict { from, to } => write!(
+                f,
+                "NAT mapping verdict {} -> {}",
+                verdict_name(*from),
+                verdict_name(*to)
+            ),
+            RefreshReason::PunchOffer => f.write_str("punch window opened"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingPublicRequest {
@@ -62,8 +121,23 @@ pub struct PeerPublic {
     pending_request: Option<PendingPublicRequest>,
     next_request_ms: u64,
     request_failures: u32,
-    advertised_mappings: Vec<(PublicTransportId, Endpoint)>,
-    advertised_flags: u8,
+    /// Every public endpoint this relationship has advertised and not yet
+    /// replaced. A mapping that merely times out stays here, so its return
+    /// is not news.
+    advertised_endpoints: Vec<Endpoint>,
+    /// Mapping verdict bits last advertised; `None` before the first look.
+    advertised_mapping: Option<u8>,
+    advertised_offer: bool,
+    /// A changed, known verdict and when it was first seen.
+    mapping_candidate: Option<(u8, u64)>,
+    last_request_started_ms: Option<u64>,
+    /// A non-urgent change arrived while a request was in flight; refresh
+    /// soon after it completes instead of cancelling it.
+    refresh_wanted: bool,
+    /// Matched exchanges since this relationship was last healthy.
+    unhealthy_exchanges: u32,
+    last_reply_ms: Option<u64>,
+    refresh_reason: Option<RefreshReason>,
 }
 
 impl Default for PeerPublic {
@@ -82,8 +156,15 @@ impl PeerPublic {
             pending_request: None,
             next_request_ms: 0,
             request_failures: 0,
-            advertised_mappings: Vec::new(),
-            advertised_flags: 0,
+            advertised_endpoints: Vec::new(),
+            advertised_mapping: None,
+            advertised_offer: false,
+            mapping_candidate: None,
+            last_request_started_ms: None,
+            refresh_wanted: false,
+            unhealthy_exchanges: 0,
+            last_reply_ms: None,
+            refresh_reason: None,
         }
     }
 
@@ -188,29 +269,149 @@ impl PeerPublic {
     }
 
     /// Call after this node's public mappings or this relationship's
-    /// coordination flags change. Identical refreshes do not accelerate
-    /// requests. The caller cancels the returned correlation, while ntfy
-    /// retains its independent persisted pacing/HTTP budget.
+    /// coordination flags change, and on every housekeeping tick. Returns a
+    /// correlation the caller must cancel; the reason is kept for
+    /// [`PeerPublic::take_refresh_reason`].
     ///
     /// `mappings` is this node's current own public mapping set, which every
-    /// relationship shares. It is passed in rather than read here because the
-    /// node-level STUN state lives in [`crate::public`]; what is per
-    /// relationship is only the memory of what this relationship last
-    /// advertised, so a NAT rebinding refreshes every relationship exactly
-    /// once and an unchanged node does not re-publish on every timer tick.
+    /// relationship shares. What is per relationship is only the memory of
+    /// what this relationship last advertised.
+    ///
+    /// Only changes a peer can act on count, and only once each:
+    ///
+    /// - an endpoint this relationship never advertised (a rebinding). A
+    ///   mapping that times out and returns, or a transport ID that changes
+    ///   behind the same endpoint, is not news;
+    /// - the first classification of the NAT mapping verdict, or a change
+    ///   between known verdicts that held for [`MAPPING_VERDICT_STABLE_MS`].
+    ///   Falling back to unknown never counts: it only means a STUN server
+    ///   stopped answering for a minute;
+    /// - this relationship's punch window opening. Its closing does not count,
+    ///   because an offer record already expires with the window.
+    ///
+    /// A window opening or a first classification makes a request due at
+    /// once, as before. Anything else waits [`REFRESH_MIN_INTERVAL_MS`] after
+    /// the previous request, never shortens a failure backoff and never
+    /// cancels a request in flight.
     pub fn request_refresh_needed(
         &mut self,
         now_ms: u64,
         mappings: &[(PublicTransportId, Endpoint)],
         flags: u8,
     ) -> Option<RequestId> {
-        if mappings == self.advertised_mappings.as_slice() && flags == self.advertised_flags {
+        let mut endpoints: Vec<Endpoint> = mappings.iter().map(|(_, endpoint)| *endpoint).collect();
+        endpoints.sort();
+        endpoints.dedup();
+        let fresh: Vec<Endpoint> = endpoints
+            .iter()
+            .filter(|endpoint| !self.advertised_endpoints.contains(endpoint))
+            .copied()
+            .collect();
+        let mut reason = None;
+        let mut urgent = false;
+        if !fresh.is_empty() {
+            self.advertised_endpoints = endpoints;
+            reason = Some(RefreshReason::NewEndpoints(fresh));
+        }
+
+        let mapping = flags & MAPPING_BITS;
+        match self.advertised_mapping {
+            None => {
+                self.advertised_mapping = Some(mapping);
+                self.mapping_candidate = None;
+            }
+            Some(current) if mapping == current || mapping == FLAG_MAPPING_UNKNOWN => {
+                self.mapping_candidate = None;
+            }
+            Some(current) if current == FLAG_MAPPING_UNKNOWN => {
+                // First classification. Known never returns to unknown, so
+                // this happens at most once per relationship and process.
+                self.advertised_mapping = Some(mapping);
+                self.mapping_candidate = None;
+                urgent = true;
+                reason = Some(RefreshReason::MappingVerdict {
+                    from: current,
+                    to: mapping,
+                });
+            }
+            Some(current) => match self.mapping_candidate {
+                Some((bits, since)) if bits == mapping => {
+                    if now_ms.saturating_sub(since) >= MAPPING_VERDICT_STABLE_MS {
+                        self.advertised_mapping = Some(mapping);
+                        self.mapping_candidate = None;
+                        reason.get_or_insert(RefreshReason::MappingVerdict {
+                            from: current,
+                            to: mapping,
+                        });
+                    }
+                }
+                _ => self.mapping_candidate = Some((mapping, now_ms)),
+            },
+        }
+
+        let offer = flags & FLAG_PUNCH_OFFER != 0;
+        if offer && !self.advertised_offer {
+            urgent = true;
+            reason = Some(RefreshReason::PunchOffer);
+        }
+        self.advertised_offer = offer;
+
+        let reason = reason?;
+        self.refresh_reason = Some(reason);
+        if urgent {
+            self.refresh_wanted = false;
+            self.next_request_ms = self.next_request_ms.min(now_ms);
+            return self.pending_request.take().map(|pending| pending.id);
+        }
+        if self.request_failures > 0 {
+            // The failure backoff stands; the retry builds a fresh record.
             return None;
         }
-        self.advertised_mappings = mappings.to_vec();
-        self.advertised_flags = flags;
-        self.next_request_ms = self.next_request_ms.min(now_ms);
-        self.pending_request.take().map(|pending| pending.id)
+        if self.pending_request.is_some() {
+            self.refresh_wanted = true;
+            return None;
+        }
+        self.next_request_ms = self.next_request_ms.min(self.paced_refresh_at(now_ms));
+        None
+    }
+
+    fn paced_refresh_at(&self, now_ms: u64) -> u64 {
+        self.last_request_started_ms
+            .map_or(now_ms, |started| {
+                started.saturating_add(REFRESH_MIN_INTERVAL_MS)
+            })
+            .max(now_ms)
+    }
+
+    /// The reason recorded by the latest refresh that counted, once.
+    pub fn take_refresh_reason(&mut self) -> Option<RefreshReason> {
+        self.refresh_reason.take()
+    }
+
+    /// Milliseconds until a request may start, or `None` while one is in flight.
+    pub fn request_delay_ms(&self, now_ms: u64) -> Option<u64> {
+        self.pending_request
+            .is_none()
+            .then(|| self.next_request_ms.saturating_sub(now_ms))
+    }
+
+    /// This relationship is healthy now: the next exchange after it goes down
+    /// again starts from the shortest refresh interval.
+    pub fn note_healthy(&mut self) {
+        self.unhealthy_exchanges = 0;
+    }
+
+    /// Whether a reply may be queued now. A punch window bypasses the pacing,
+    /// since its offer is only useful while that window is open.
+    pub fn reply_allowed(&self, now_ms: u64, punch_window_open: bool) -> bool {
+        punch_window_open
+            || self
+                .last_reply_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= REPLY_MIN_INTERVAL_MS)
+    }
+
+    pub fn reply_queued(&mut self, now_ms: u64) {
+        self.last_reply_ms = Some(now_ms);
     }
 
     pub fn request_due(&self, now_ms: u64) -> bool {
@@ -231,6 +432,9 @@ impl PeerPublic {
             id,
             expires_at_ms: now_ms.saturating_add(expires_at_unix_ms - now_unix_ms),
         });
+        // The record behind this request carries everything current.
+        self.last_request_started_ms = Some(now_ms);
+        self.refresh_wanted = false;
         true
     }
 
@@ -252,6 +456,7 @@ impl PeerPublic {
 
     fn fail_request(&mut self, now_ms: u64) {
         self.pending_request = None;
+        self.refresh_wanted = false;
         self.request_failures = self.request_failures.saturating_add(1).min(16);
         let delay = REQUEST_RETRY_MS
             .saturating_mul(1_u64 << (self.request_failures - 1).min(6))
@@ -263,7 +468,17 @@ impl PeerPublic {
         if self.pending_request.is_some_and(|p| p.id == id) {
             self.pending_request = None;
             self.request_failures = 0;
-            self.next_request_ms = now_ms.saturating_add(REQUEST_REFRESH_MS);
+            if std::mem::take(&mut self.refresh_wanted) {
+                self.next_request_ms = self.paced_refresh_at(now_ms);
+            } else {
+                // Each exchange that leaves the path down doubles the wait,
+                // up to four hours; note_healthy starts over.
+                let interval = REQUEST_REFRESH_MS
+                    .saturating_mul(1 << self.unhealthy_exchanges.min(8))
+                    .min(MAX_REQUEST_REFRESH_MS);
+                self.unhealthy_exchanges = self.unhealthy_exchanges.saturating_add(1);
+                self.next_request_ms = now_ms.saturating_add(interval);
+            }
         }
     }
 }
