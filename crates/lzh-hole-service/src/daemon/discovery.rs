@@ -19,10 +19,7 @@ use super::status::component;
 use super::*;
 
 /// ` (ntfy budget 57/128 in 24h, this peer 40)`, or nothing without an actor.
-fn budget_note(
-    handle: Option<&lzh_hole_discovery::NtfyHandle>,
-    relationship: RelationshipId,
-) -> String {
+fn budget_note(handle: Option<&DaemonNtfyHandle>, relationship: RelationshipId) -> String {
     let Some(handle) = handle else {
         return String::new();
     };
@@ -371,44 +368,58 @@ impl Daemon {
         if !self.network_enabled {
             return;
         }
+        let wall_ms = self.wall_unix_ms();
+        let steady = !self.peers.is_empty()
+            && self.peers.values().all(|peer| {
+                peer.engine_snapshot(self.engines.as_ref(), wall_ms)
+                    .is_some_and(|snapshot| snapshot.currently_healthy)
+            });
         let ids = self
             .transports
             .iter()
             .map(|socket| socket.id)
             .collect::<Vec<_>>();
         for id in ids {
-            let mut transaction = [0; TRANSACTION_ID_LEN];
-            if getrandom::fill(&mut transaction).is_err() {
+            let mut rng_failed = false;
+            let effects =
+                match self
+                    .public
+                    .start_stun_batch(id.0, self.monotonic_ms(), steady, || {
+                        let mut transaction = [0; TRANSACTION_ID_LEN];
+                        if getrandom::fill(&mut transaction).is_err() {
+                            rng_failed = true;
+                            None
+                        } else {
+                            Some(transaction)
+                        }
+                    }) {
+                    Ok(effects) => effects,
+                    Err(_) => {
+                        self.record_drop("stun_encode_failed", 1);
+                        continue;
+                    }
+                };
+            if rng_failed {
                 self.record_drop("stun_randomness_failed", 1);
-                continue;
             }
-            let effect = match self
-                .public
-                .start_stun(id.0, transaction, self.monotonic_ms())
-            {
-                Ok(Some(effect)) => effect,
-                Ok(None) => continue,
-                Err(_) => {
-                    self.record_drop("stun_encode_failed", 1);
-                    continue;
+            for effect in effects {
+                if self.transports.get(id).is_none() {
+                    break;
                 }
-            };
-            let Some(socket) = self.transports.get(id) else {
-                continue;
-            };
-            match socket.socket.try_send_to(&effect.packet, effect.server) {
-                Ok(written) if written == effect.packet.len() => {
-                    self.bytes.udp_tx = self.bytes.udp_tx.saturating_add(written as u64);
-                }
-                _ => {
-                    self.public
-                        .stun_send_failed(id.0, transaction, self.monotonic_ms());
-                    self.record_drop("stun_send_failed", 1);
-                    self.stun_status = component(
-                        ComponentState::Degraded,
-                        "STUN send failed; data transports retained",
-                        self.stun_status.last_success_unix_ms,
-                    );
+                match self.send_on_transport(id, &effect.packet, effect.server) {
+                    Ok(written) if written == effect.packet.len() => {
+                        self.bytes.udp_tx = self.bytes.udp_tx.saturating_add(written as u64);
+                    }
+                    _ => {
+                        self.public
+                            .stun_send_failed(id.0, effect.transaction, self.monotonic_ms());
+                        self.record_drop("stun_send_failed", 1);
+                        self.stun_status = component(
+                            ComponentState::Degraded,
+                            "STUN send failed; data transports retained",
+                            self.stun_status.last_success_unix_ms,
+                        );
+                    }
                 }
             }
         }
@@ -438,9 +449,10 @@ impl Daemon {
                         "measured {} on transport {}; not peer health",
                         mapping.endpoint, id.0
                     ),
-                    Some(now_unix_ms()),
+                    Some(self.wall_unix_ms()),
                 );
                 self.refresh_public_requests();
+                self.maybe_queue_requests();
             }
             Ok(None) => self.record_drop("unexpected_stun", 1),
             Err(_) => self.record_drop("bad_stun_response", 1),
@@ -516,6 +528,9 @@ impl Daemon {
                     "peer {}: ntfy published signed {kind:?} {request_id}{budget}",
                     peer.label()
                 );
+                if kind == MessageKind::Request {
+                    peer.public.note_request_published(request_id);
+                }
                 peer.ntfy.clear_block();
                 let now = now_unix_ms();
                 if peer.ntfy.subscribed {
@@ -622,6 +637,8 @@ impl Daemon {
             return;
         }
         let monotonic = self.monotonic_ms();
+        let wall_unix_ms = self.wall_unix_ms();
+        let wall_unix_us = self.wall_unix_us();
         let (stun_servers, forbidden_addresses) = self.node_fact_parts();
         let self_key = self.self_key();
         let boot_id = self.boot_id;
@@ -642,6 +659,8 @@ impl Daemon {
             stun_servers,
             forbidden_addresses,
             monotonic_ms: monotonic,
+            wall_unix_ms,
+            wall_unix_us,
             flags,
             punch_offer_deadline,
         };
@@ -695,20 +714,29 @@ impl Daemon {
         ));
         let action = facts.apply_exchange(peer, &verified, delivery);
 
+        let had_updates = !updates.is_empty();
         let tagged = updates
             .into_iter()
             .map(|update| (relationship, update))
             .collect::<Vec<_>>();
         self.apply_tagged_updates(tagged);
+        if had_updates
+            && let Some(peer) = self.peers.get_mut(&relationship)
+            && !peer
+                .engine_snapshot(self.engines.as_ref(), wall_unix_ms)
+                .is_some_and(|snapshot| snapshot.currently_healthy)
+        {
+            peer.public.accelerate_on_peer_update(monotonic);
+        }
 
         match action {
             ExchangeAction::ReplyOnce(request_id) => {
                 let Some(peer) = self.peers.get_mut(&relationship) else {
                     return;
                 };
-                if peer.ntfy.waiting() {
+                if peer.ntfy.waiting_at(wall_unix_ms) {
                     let status = peer.ntfy.degraded(
-                        "live request verified, but its reply is deferred until the persisted ntfy                          retry boundary; peer must use a fresh request"
+                        "live request verified, but its reply is deferred until the persisted ntfy retry boundary; peer must use a fresh request"
                             .to_owned(),
                     );
                     peer.ntfy.status = status;
@@ -757,6 +785,8 @@ impl Daemon {
                         .collect(),
                     forbidden_addresses: self.forbidden_addresses(),
                     monotonic_ms: self.monotonic_ms(),
+                    wall_unix_ms: self.wall_unix_ms(),
+                    wall_unix_us: self.wall_unix_us(),
                     flags: self.record_flags_for(relationship),
                     punch_offer_deadline: self.punch_offer_deadline_for(relationship),
                 };
@@ -785,7 +815,8 @@ impl Daemon {
         if !self.network_enabled {
             return;
         }
-        let now = now_unix_ms();
+        let now = self.wall_unix_ms();
+        let monotonic = self.monotonic_ms();
         let healthy: Vec<RelationshipId> = self
             .peers
             .iter()
@@ -796,8 +827,10 @@ impl Daemon {
             .map(|(id, _)| *id)
             .collect();
         for id in healthy {
-            if let Some(peer) = self.peers.get_mut(&id) {
-                peer.public.note_healthy();
+            if let Some(peer) = self.peers.get_mut(&id)
+                && let Some(request) = peer.public.note_healthy(monotonic)
+            {
+                peer.exchange.cancel_request(request);
             }
         }
         for id in self.peer_order.clone() {
@@ -814,7 +847,8 @@ impl Daemon {
             return;
         }
         let monotonic = self.monotonic_ms();
-        let now = now_unix_ms();
+        let now = self.wall_unix_ms();
+        let now_us = self.wall_unix_us();
         if self.public.own_mappings(monotonic).is_empty() {
             return;
         }
@@ -842,11 +876,13 @@ impl Daemon {
                 stun_servers: stun_servers.clone(),
                 forbidden_addresses: forbidden_addresses.clone(),
                 monotonic_ms: monotonic,
+                wall_unix_ms: now,
+                wall_unix_us: now_us,
                 flags,
                 punch_offer_deadline,
             };
             peer.ntfy.subscribed
-                && !peer.ntfy.waiting()
+                && !peer.ntfy.waiting_at(now)
                 && peer.public.request_due(monotonic)
                 && !facts.peer_is_healthy(peer, now)
         };
@@ -884,6 +920,8 @@ impl Daemon {
             stun_servers,
             forbidden_addresses,
             monotonic_ms: monotonic,
+            wall_unix_ms: now,
+            wall_unix_us: now_us,
             flags,
             punch_offer_deadline,
         };

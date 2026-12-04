@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::message::{MessageKind, RequestId, SignedPayload};
 use crate::pacing::{
     BudgetRefusal, BudgetUsage, HostGate, MIN_HOST_INTERVAL, MISSING_RETRY_AFTER_BACKOFF,
-    OPERATION_WINDOW, OperationBudget, PacingSnapshot, reconnect_delay,
+    OPERATION_WINDOW, OperationBudget, PacingClock, PacingDeadline, PacingSnapshot, Reservation,
+    reconnect_delay,
 };
 use crate::transport::{
     MAX_NTFY_TOPICS, NtfyError, NtfyEvent, NtfyOperation, TryPublishError, build_client,
@@ -66,7 +68,7 @@ pub(crate) enum SubscriptionState {
 struct Subscription {
     state: SubscriptionState,
     failures: u32,
-    next_attempt: Instant,
+    next_attempt: PacingDeadline,
     announced: bool,
     last_activity: Instant,
     connected_at: Instant,
@@ -85,7 +87,7 @@ pub(crate) struct Scheduler {
 impl Scheduler {
     pub(crate) fn new(
         relationships: impl IntoIterator<Item = RelationshipId>,
-        now: Instant,
+        now: PacingClock,
     ) -> Self {
         let subscriptions = relationships
             .into_iter()
@@ -95,10 +97,10 @@ impl Scheduler {
                     Subscription {
                         state: SubscriptionState::Idle,
                         failures: 0,
-                        next_attempt: now,
+                        next_attempt: PacingDeadline::ready(now),
                         announced: false,
-                        last_activity: now,
-                        connected_at: now,
+                        last_activity: now.mono,
+                        connected_at: now.mono,
                     },
                 )
             })
@@ -120,9 +122,14 @@ impl Scheduler {
             .map(|subscription| subscription.failures)
     }
 
-    pub(crate) fn next_attempt(&self, relationship: &RelationshipId) -> Option<Instant> {
+    pub(crate) fn next_attempt(
+        &self,
+        relationship: &RelationshipId,
+        now: PacingClock,
+    ) -> Result<Option<Instant>, NtfyError> {
         self.get(relationship)
-            .map(|subscription| subscription.next_attempt)
+            .map(|subscription| subscription.next_attempt.ready_at(now))
+            .transpose()
     }
 
     pub(crate) fn is_announced(&self, relationship: &RelationshipId) -> bool {
@@ -192,15 +199,27 @@ impl Scheduler {
         }
     }
 
+    /// Reset every `Idle` relationship's failure backoff to ready after a
+    /// verified network transition. The shared `HostGate` and rolling budget
+    /// still govern the actual HTTP start time.
+    pub(crate) fn reset_idle_backoff(&mut self, now: PacingClock) {
+        for subscription in self.subscriptions.values_mut() {
+            if subscription.state == SubscriptionState::Idle {
+                subscription.failures = 0;
+                subscription.next_attempt = PacingDeadline::ready(now);
+            }
+        }
+    }
+
     /// Return this relationship to `Idle` with its own bounded backoff. Other
     /// relationships keep their own failure counts and attempt times.
     pub(crate) fn schedule_reconnect(
         &mut self,
         relationship: RelationshipId,
-        now: Instant,
+        now: PacingClock,
         delay: Duration,
     ) -> Result<(), NtfyError> {
-        let at = now.checked_add(delay).ok_or(NtfyError::ScheduleOverflow)?;
+        let at = PacingDeadline::after(now, delay)?;
         let Some(subscription) = self.subscriptions.get_mut(&relationship) else {
             return Ok(());
         };
@@ -210,24 +229,35 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Relationship whose own backoff has expired at `at`, oldest first.
-    pub(crate) fn due_subscribe(&self, at: Instant) -> Option<RelationshipId> {
+    /// Relationship whose own backoff will have expired within `gate_wait` of
+    /// `now`, oldest first.
+    pub(crate) fn due_subscribe(
+        &self,
+        now: PacingClock,
+        gate_wait: Duration,
+    ) -> Option<RelationshipId> {
         self.subscriptions
             .iter()
             .filter(|(_, subscription)| {
-                subscription.state == SubscriptionState::Idle && subscription.next_attempt <= at
+                subscription.state == SubscriptionState::Idle
+                    && subscription.next_attempt.remaining(now) <= gate_wait
             })
-            .min_by_key(|(relationship, subscription)| (subscription.next_attempt, **relationship))
+            .min_by_key(|(relationship, subscription)| {
+                (subscription.next_attempt.order_key(now), **relationship)
+            })
             .map(|(relationship, _)| *relationship)
     }
 
     /// Earliest per-relationship backoff deadline still outstanding.
-    pub(crate) fn earliest_attempt(&self) -> Option<Instant> {
-        self.subscriptions
-            .values()
-            .filter(|subscription| subscription.state == SubscriptionState::Idle)
-            .map(|subscription| subscription.next_attempt)
-            .min()
+    pub(crate) fn earliest_attempt(&self, now: PacingClock) -> Result<Option<Instant>, NtfyError> {
+        let mut earliest: Option<Instant> = None;
+        for subscription in self.subscriptions.values() {
+            if subscription.state == SubscriptionState::Idle {
+                let at = subscription.next_attempt.ready_at(now)?;
+                earliest = Some(earliest.map_or(at, |prev| prev.min(at)));
+            }
+        }
+        Ok(earliest)
     }
 
     /// Earliest idle deadline among established streams.
@@ -281,10 +311,11 @@ pub(crate) fn next_host_operation(
     gate: &HostGate,
     ready_publishes: &[RelationshipId],
     last: Option<NtfyOperation>,
-    now: Instant,
+    now: PacingClock,
 ) -> Result<NextOperation, NtfyError> {
+    let gate_wait = gate.remaining(now)?;
     let gate_ready = gate.ready_at(now)?;
-    let subscribe = scheduler.due_subscribe(gate_ready);
+    let subscribe = scheduler.due_subscribe(now, gate_wait);
     let publish = ready_publishes.first().copied();
     let chosen = match (subscribe, publish) {
         (None, None) => None,
@@ -297,13 +328,13 @@ pub(crate) fn next_host_operation(
         }),
     };
     if let Some(operation) = chosen {
-        if gate_ready <= now {
+        if gate_wait.is_zero() {
             return Ok(operation);
         }
         return Ok(NextOperation::Wait(gate_ready));
     }
     // Nothing can start even when the gate opens; wake at the earliest backoff.
-    Ok(match scheduler.earliest_attempt() {
+    Ok(match scheduler.earliest_attempt(now)? {
         Some(at) => NextOperation::Wait(at.max(gate_ready)),
         None => NextOperation::Idle,
     })
@@ -441,9 +472,19 @@ async fn read_stream(
     }
 }
 
+/// Maximum single sleep slice while waiting on a deadline, so waking from
+/// macOS system sleep (during which `Instant` paused) re-samples
+/// [`PacingClock::now`] promptly instead of waiting out the frozen timer.
+const WAKE_RECHECK_INTERVAL: Duration = MIN_HOST_INTERVAL;
+
+fn capped_sleep_deadline(at: Instant, now: Instant) -> Instant {
+    now.checked_add(WAKE_RECHECK_INTERVAL)
+        .map_or(at, |cap| at.min(cap))
+}
+
 async fn sleep_until(at: Option<Instant>) {
     match at {
-        Some(at) => tokio::time::sleep_until(at).await,
+        Some(at) => tokio::time::sleep_until(capped_sleep_deadline(at, Instant::now())).await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -462,6 +503,8 @@ pub struct NtfyHandle {
     requests: Arc<Mutex<BTreeMap<RelationshipId, RequestPublication>>>,
     offers: Arc<Mutex<BTreeMap<RelationshipId, CancellationToken>>>,
     usage: Arc<Mutex<BudgetUsage>>,
+    network_generation: Arc<AtomicU64>,
+    reconnect_requested: Arc<AtomicBool>,
     changed: Arc<Notify>,
     cancel: CancellationToken,
 }
@@ -607,6 +650,22 @@ impl NtfyHandle {
         }
     }
 
+    /// Signal that the host's physical network or sleep state changed.
+    ///
+    /// Always rebuilds the actor's HTTP client (dropping pooled half-open TCP/TLS
+    /// sockets) and clears `Idle` exponential backoffs. When
+    /// `reconnect_streams` is true (e.g. physical IP/gateway changed or waking
+    /// with an unhealthy peer), active streams are also closed and re-queued;
+    /// actual HTTP starts remain strictly governed by `HostGate` and the rolling
+    /// 24-hour budget.
+    pub fn notify_network_changed(&self, reconnect_streams: bool) {
+        if reconnect_streams {
+            self.reconnect_requested.store(true, Ordering::Release);
+        }
+        self.network_generation.fetch_add(1, Ordering::AcqRel);
+        self.changed.notify_one();
+    }
+
     /// Cancel connection attempts, backoff sleeps, publishing and stream reads.
     pub fn cancel(&self) {
         self.cancel.cancel();
@@ -628,7 +687,7 @@ struct ActorState {
 }
 
 impl ActorState {
-    fn new(config: &NtfyConfig, capacity: usize, now: Instant) -> Self {
+    fn new(config: &NtfyConfig, capacity: usize, now: PacingClock) -> Self {
         Self {
             gate: HostGate::default(),
             budget: OperationBudget::new(config.operation_budget)
@@ -673,6 +732,8 @@ pub struct NtfyTransport {
     config: NtfyConfig,
     client: reqwest::Client,
     outgoing: mpsc::Receiver<PublishCommand>,
+    network_generation: Arc<AtomicU64>,
+    reconnect_requested: Arc<AtomicBool>,
     changed: Arc<Notify>,
     events: mpsc::Sender<NtfyEvent>,
     cancel: CancellationToken,
@@ -719,6 +780,8 @@ impl NtfyTransport {
         let (events, event_rx) = mpsc::channel(capacity);
         let cancel = CancellationToken::new();
         let changed = Arc::new(Notify::new());
+        let network_generation = Arc::new(AtomicU64::new(0));
+        let reconnect_requested = Arc::new(AtomicBool::new(false));
         let usage = Arc::new(Mutex::new(BudgetUsage {
             maximum: config.operation_budget,
             ..BudgetUsage::default()
@@ -729,6 +792,8 @@ impl NtfyTransport {
             requests: Arc::new(Mutex::new(BTreeMap::new())),
             offers: Arc::new(Mutex::new(BTreeMap::new())),
             usage: usage.clone(),
+            network_generation: network_generation.clone(),
+            reconnect_requested: reconnect_requested.clone(),
             changed: changed.clone(),
             cancel: cancel.clone(),
         };
@@ -737,6 +802,8 @@ impl NtfyTransport {
                 config,
                 client,
                 outgoing,
+                network_generation,
+                reconnect_requested,
                 changed,
                 events,
                 cancel,
@@ -761,14 +828,17 @@ impl NtfyTransport {
     }
 
     async fn run_inner(mut self) -> Result<(), NtfyError> {
-        let mut state = ActorState::new(&self.config, self.capacity, Instant::now());
+        let mut state = ActorState::new(&self.config, self.capacity, PacingClock::now());
         // The actor keeps one sender alive for its whole run, so a closed reader
         // channel cannot be observed while this actor is running.
         let (lines_tx, mut lines_rx) =
             mpsc::channel::<StreamMessage>(stream_capacity(self.capacity));
         self.restore_pacing(&mut state.gate, &mut state.budget)
             .await?;
+        let mut observed_generation = 0u64;
         loop {
+            self.apply_network_change(&mut state, &mut observed_generation)
+                .await?;
             self.drain_streams(&mut state, &mut lines_rx).await?;
             self.expire_idle(&mut state).await?;
             self.drain_commands(&mut state).await?;
@@ -778,7 +848,7 @@ impl NtfyTransport {
                 &state.gate,
                 &ready,
                 state.last,
-                Instant::now(),
+                PacingClock::now(),
             )?;
             match decision {
                 NextOperation::Subscribe(relationship) => {
@@ -867,16 +937,17 @@ impl NtfyTransport {
                 relationship,
                 detail,
             } => {
-                self.fail_stream(state, relationship, Instant::now(), detail)
+                self.fail_stream(state, relationship, PacingClock::now(), detail)
                     .await
             }
             StreamMessage::Line { relationship, line } => {
-                let now = Instant::now();
+                let clock = PacingClock::now();
+                let now = clock.mono;
                 let line = match line {
                     Ok(line) => line,
                     Err(error) => {
                         return self
-                            .fail_stream(state, relationship, now, error.to_string())
+                            .fail_stream(state, relationship, clock, error.to_string())
                             .await;
                     }
                 };
@@ -919,10 +990,53 @@ impl NtfyTransport {
         }
     }
 
+    async fn apply_network_change(
+        &mut self,
+        state: &mut ActorState,
+        observed_generation: &mut u64,
+    ) -> Result<(), NtfyError> {
+        let current = self.network_generation.load(Ordering::Acquire);
+        if current == *observed_generation {
+            return Ok(());
+        }
+        *observed_generation = current;
+        let reconnect_streams = self.reconnect_requested.swap(false, Ordering::AcqRel);
+        match build_client(&self.config) {
+            Ok(client) => self.client = client,
+            Err(error) => {
+                self.report(None, &error).await?;
+            }
+        }
+        let now = PacingClock::now();
+        state.scheduler.reset_idle_backoff(now);
+        if reconnect_streams {
+            let active: Vec<RelationshipId> = self
+                .config
+                .relationships()
+                .filter(|relationship| {
+                    matches!(
+                        state.scheduler.state(relationship),
+                        Some(SubscriptionState::Streaming | SubscriptionState::Connecting)
+                    )
+                })
+                .collect();
+            for relationship in active {
+                state.stop_reader(&relationship);
+                state.scheduler.set_failures(&relationship, 0);
+                state
+                    .scheduler
+                    .schedule_reconnect(relationship, now, Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn expire_idle(&mut self, state: &mut ActorState) -> Result<(), NtfyError> {
         loop {
-            let now = Instant::now();
-            let Some(relationship) = state.scheduler.expired_idle(now, SUBSCRIPTION_IDLE_TIMEOUT)
+            let now = PacingClock::now();
+            let Some(relationship) = state
+                .scheduler
+                .expired_idle(now.mono, SUBSCRIPTION_IDLE_TIMEOUT)
             else {
                 return Ok(());
             };
@@ -941,14 +1055,14 @@ impl NtfyTransport {
         &mut self,
         state: &mut ActorState,
         relationship: RelationshipId,
-        now: Instant,
+        now: PacingClock,
         detail: String,
     ) -> Result<(), NtfyError> {
         match state.scheduler.state(&relationship) {
             Some(SubscriptionState::Streaming) | Some(SubscriptionState::Connecting) => {}
             _ => return Ok(()),
         }
-        let connected_for = state.scheduler.connected_for(&relationship, now);
+        let connected_for = state.scheduler.connected_for(&relationship, now.mono);
         let previous = state.scheduler.failures(&relationship).unwrap_or(0);
         let failures = failures_after_connection(previous, connected_for);
         state.scheduler.set_failures(&relationship, failures);
@@ -978,17 +1092,18 @@ impl NtfyTransport {
             Ok(()) => {}
             Err(error @ NtfyError::Cancelled) => return Err(error),
             Err(error) => {
-                let now = Instant::now();
                 state.stop_reader(&relationship);
-                state
-                    .scheduler
-                    .schedule_reconnect(relationship, now, MIN_HOST_INTERVAL)?;
+                state.scheduler.schedule_reconnect(
+                    relationship,
+                    PacingClock::now(),
+                    MIN_HOST_INTERVAL,
+                )?;
                 return self
                     .report_with_retry(Some(relationship), &error, state)
                     .await;
             }
         }
-        let reserved_at = match self
+        let reservation = match self
             .reserve_operation(
                 &mut state.gate,
                 &mut state.budget,
@@ -997,13 +1112,13 @@ impl NtfyTransport {
             )
             .await
         {
-            Ok(at) => at,
+            Ok(reservation) => reservation,
             Err(NtfyError::DailyBudgetExhausted(_)) => {
                 // The gate now carries the rolling-window recovery delay; put the
                 // relationship back to Idle so the scheduler retries it later.
                 state.scheduler.schedule_reconnect(
                     relationship,
-                    Instant::now(),
+                    PacingClock::now(),
                     MIN_HOST_INTERVAL,
                 )?;
                 return Ok(());
@@ -1012,7 +1127,7 @@ impl NtfyTransport {
                 // Only this relationship waits; the shared gate is untouched.
                 state.scheduler.schedule_reconnect(
                     relationship,
-                    Instant::now(),
+                    PacingClock::now(),
                     retry_after.max(MIN_HOST_INTERVAL),
                 )?;
                 return Ok(());
@@ -1027,15 +1142,16 @@ impl NtfyTransport {
             Err(error @ NtfyError::Cancelled) => return Err(error),
             Err(error) => {
                 if error.sent_nothing() {
-                    state.budget.refund(reserved_at);
+                    state.budget.refund(reservation);
                     self.persist_pacing(&state.gate, &state.budget)?;
                 }
-                let now = Instant::now();
                 let failures = state.scheduler.bump_failures(&relationship);
                 state.stop_reader(&relationship);
-                state
-                    .scheduler
-                    .schedule_reconnect(relationship, now, reconnect_delay(failures))?;
+                state.scheduler.schedule_reconnect(
+                    relationship,
+                    PacingClock::now(),
+                    reconnect_delay(failures),
+                )?;
                 // Retry-After is host-level: it applies to every relationship.
                 if let Some(delay) = required_retry_after(&error) {
                     self.defer_pacing(
@@ -1122,7 +1238,7 @@ impl NtfyTransport {
         let Some(payload) = self.admitted_payload(&command).await? else {
             return Ok(());
         };
-        let reserved_at = match self
+        let reservation = match self
             .reserve_operation(
                 &mut state.gate,
                 &mut state.budget,
@@ -1131,7 +1247,7 @@ impl NtfyTransport {
             )
             .await
         {
-            Ok(at) => at,
+            Ok(reservation) => reservation,
             Err(
                 error @ (NtfyError::DailyBudgetExhausted(_)
                 | NtfyError::BudgetShareExhausted { .. }),
@@ -1179,7 +1295,7 @@ impl NtfyTransport {
             Err(error) => {
                 if error.sent_nothing() {
                     // Nothing reached the server, so nothing was spent there.
-                    state.budget.refund(reserved_at);
+                    state.budget.refund(reservation);
                     self.persist_pacing(&state.gate, &state.budget)?;
                 }
                 if let Some(delay) = required_retry_after(&error) {
@@ -1281,20 +1397,20 @@ impl NtfyTransport {
         budget: &mut OperationBudget,
         operation: NtfyOperation,
         relationship: Option<RelationshipId>,
-    ) -> Result<Instant, NtfyError> {
-        let now = Instant::now();
+    ) -> Result<Reservation, NtfyError> {
+        let now = PacingClock::now();
         match budget.reserve(now, relationship, operation) {
-            Ok(at) => {
-                gate.note_start(now);
+            Ok(reservation) => {
+                gate.note_start(now)?;
                 self.pacing_reason = None;
                 self.persist_pacing(gate, budget)?;
-                Ok(at)
+                Ok(reservation)
             }
             Err(BudgetRefusal::Exhausted) => {
                 let error = NtfyError::DailyBudgetExhausted(budget.maximum());
                 let retry_after = budget.recovery_delay(now).unwrap_or(OPERATION_WINDOW);
                 self.defer_pacing(gate, budget, retry_after, error.to_string())?;
-                let effective_wait = gate.remaining(Instant::now())?;
+                let effective_wait = gate.remaining(PacingClock::now())?;
                 self.emit(NtfyEvent::Error {
                     relationship,
                     operation,
@@ -1327,7 +1443,7 @@ impl NtfyTransport {
         delay: Duration,
         reason: String,
     ) -> Result<(), NtfyError> {
-        let now = Instant::now();
+        let now = PacingClock::now();
         let previous = gate.remaining(now)?;
         gate.defer(now, delay)?;
         if delay >= previous || self.pacing_reason.is_none() {
@@ -1349,15 +1465,14 @@ impl NtfyTransport {
         gate: &HostGate,
         budget: &OperationBudget,
     ) -> Result<(), NtfyError> {
-        *self.usage.lock().expect("usage lock poisoned") = budget.usage(Instant::now());
+        let now = PacingClock::now();
+        *self.usage.lock().expect("usage lock poisoned") = budget.usage(now);
         let Some(store) = &mut self.pacing_store else {
             return Ok(());
         };
-        let now = Instant::now();
-        let wall_now = SystemTime::now();
         let snapshot = PacingSnapshot {
-            operation_starts_unix_ms: budget.starts_unix_ms(now, wall_now),
-            not_before_unix_ms: gate.not_before_unix_ms(now, wall_now)?,
+            operation_starts_unix_ms: budget.starts_unix_ms(now),
+            not_before_unix_ms: gate.not_before_unix_ms(now)?,
             reason: self.pacing_reason.clone(),
             ..PacingSnapshot::empty()
         };
@@ -1380,7 +1495,7 @@ impl NtfyTransport {
                 // A one-time migration must not invent legacy HTTP timestamps.
                 // Apply only the normal host cooldown, then persist that gate so
                 // a restart cannot restart the cooldown itself.
-                gate.defer(Instant::now(), MIN_HOST_INTERVAL)?;
+                gate.defer(PacingClock::now(), MIN_HOST_INTERVAL)?;
                 self.pacing_reason = None;
                 self.persist_pacing(gate, budget)?;
             }
@@ -1390,11 +1505,10 @@ impl NtfyTransport {
                 snapshot
                     .validate(self.config.operation_budget)
                     .map_err(NtfyError::PacingState)?;
-                let now = Instant::now();
-                let wall_now = SystemTime::now();
-                budget.restore(&snapshot.operation_starts_unix_ms, now, wall_now);
+                let now = PacingClock::now();
+                budget.restore(&snapshot.operation_starts_unix_ms, now);
                 *self.usage.lock().expect("usage lock poisoned") = budget.usage(now);
-                gate.restore(snapshot.not_before_unix_ms, now, wall_now)?;
+                gate.restore(snapshot.not_before_unix_ms, now)?;
                 self.pacing_reason = snapshot.reason;
                 let remaining = gate.remaining(now)?;
                 if !remaining.is_zero() {
@@ -1421,12 +1535,12 @@ impl NtfyTransport {
         error: &NtfyError,
         state: &ActorState,
     ) -> Result<(), NtfyError> {
-        let now = Instant::now();
+        let now = PacingClock::now();
         let mut retry_after = state.gate.remaining(now)?;
         if let Some(relationship) = relationship
-            && let Some(at) = state.scheduler.next_attempt(&relationship)
+            && let Some(at) = state.scheduler.next_attempt(&relationship, now)?
         {
-            retry_after = retry_after.max(at.saturating_duration_since(now));
+            retry_after = retry_after.max(at.saturating_duration_since(now.mono));
         }
         self.emit(NtfyEvent::Error {
             relationship,

@@ -175,14 +175,64 @@ async fn resolve_host(
 /// network rather than a reason to give up.
 fn plan_queries(config: &GatewayDnsConfig) -> Result<Vec<QueryPlan>, ResolveError> {
     let snapshots = enumerate_interface_prefixes()?;
-    let candidates = candidate_interfaces(&snapshots, config.interface.as_deref())?;
+    plan_queries_with(
+        config,
+        &snapshots,
+        |name| dhcp_dns_servers(name).unwrap_or_default(),
+        |name| default_gateway_ipv4(name).ok(),
+        |server| ipv4_route_sources(&snapshots, server),
+    )
+}
+
+fn plan_queries_with(
+    config: &GatewayDnsConfig,
+    snapshots: &[InterfacePrefixes],
+    mut read_lease: impl FnMut(&str) -> Vec<Ipv4Addr>,
+    mut read_gateway: impl FnMut(&str) -> Option<Ipv4Addr>,
+    mut read_sources: impl FnMut(Ipv4Addr) -> std::io::Result<BTreeSet<(u32, Ipv4Addr)>>,
+) -> Result<Vec<QueryPlan>, ResolveError> {
+    let candidates = candidate_interfaces(snapshots, config.interface.as_deref())?;
+    struct OrderedCandidate<'a> {
+        no_gateway: bool,
+        no_lease: bool,
+        order: usize,
+        snapshot: &'a InterfacePrefixes,
+        leased: Vec<Ipv4Addr>,
+        gateway: Option<Ipv4Addr>,
+    }
+
+    let mut ordered: Vec<OrderedCandidate<'_>> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(order, snapshot)| {
+            let leased = read_lease(&snapshot.interface.name);
+            let gateway = read_gateway(&snapshot.interface.name);
+            OrderedCandidate {
+                no_gateway: gateway.is_none(),
+                no_lease: leased.is_empty(),
+                order,
+                snapshot,
+                leased,
+                gateway,
+            }
+        })
+        .collect();
+    // Try interfaces that actually hold a default gateway before gateway-less
+    // adapters (such as isolated LAN/bridge interfaces), preserving snapshot
+    // order among ties.
+    ordered.sort_by_key(|item| (item.no_gateway, item.no_lease, item.order));
+
     let mut plans: Vec<QueryPlan> = Vec::new();
     let mut last: Option<ResolveError> = None;
-    for snapshot in candidates {
-        let leased = dhcp_dns_servers(&snapshot.interface.name).unwrap_or_default();
-        let gateway = default_gateway_ipv4(&snapshot.interface.name).ok();
+    for OrderedCandidate {
+        snapshot,
+        leased,
+        gateway,
+        ..
+    } in ordered
+    {
         for server in servers_for(config, &leased, gateway) {
-            match plan_for_server(snapshot, &snapshots, server, config.bind_ip) {
+            match plan_for_server_with(snapshot, server, config.bind_ip, &mut read_sources) {
                 Ok(plan) => {
                     if !plans.contains(&plan) {
                         plans.push(plan);
@@ -226,13 +276,13 @@ fn servers_for(
         .collect()
 }
 
-fn plan_for_server(
+fn plan_for_server_with(
     snapshot: &InterfacePrefixes,
-    snapshots: &[InterfacePrefixes],
     server: SocketAddrV4,
     bind_ip: Option<Ipv4Addr>,
+    read_sources: &mut impl FnMut(Ipv4Addr) -> std::io::Result<BTreeSet<(u32, Ipv4Addr)>>,
 ) -> Result<QueryPlan, ResolveError> {
-    let sources = ipv4_route_sources(snapshots, *server.ip())?;
+    let sources = read_sources(*server.ip())?;
     let bind_ip = choose_source(snapshot, &sources, *server.ip(), bind_ip)?;
     Ok(QueryPlan {
         interface: snapshot.interface.name.clone(),

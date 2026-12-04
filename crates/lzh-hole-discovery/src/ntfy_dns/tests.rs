@@ -275,6 +275,56 @@ fn inspect_query_plans() {
     }
 }
 
+#[test]
+fn interfaces_with_a_default_gateway_outrank_gatewayless_adapters() {
+    let bridge = snapshot(
+        "en3",
+        13,
+        &[(Ipv4Addr::new(192, 168, 50, 2), 24)],
+        true,
+        false,
+        false,
+    );
+    let uplink = snapshot(
+        "en7",
+        26,
+        &[(Ipv4Addr::new(192, 168, 8, 164), 24)],
+        true,
+        false,
+        false,
+    );
+    let snapshots = vec![bridge, uplink];
+    let bridge_dns = Ipv4Addr::new(192, 168, 50, 1);
+    let uplink_gw = Ipv4Addr::new(192, 168, 8, 1);
+    let uplink_dns = Ipv4Addr::new(223, 5, 5, 5);
+    let plans = plan_queries_with(
+        &GatewayDnsConfig::default(),
+        &snapshots,
+        |name| match name {
+            "en3" => vec![bridge_dns],
+            "en7" => vec![uplink_dns],
+            _ => Vec::new(),
+        },
+        |name| match name {
+            "en7" => Some(uplink_gw),
+            _ => None,
+        },
+        |server| {
+            if server == bridge_dns {
+                Ok(sources(&[(13, Ipv4Addr::new(192, 168, 50, 2))]))
+            } else {
+                Ok(sources(&[(26, Ipv4Addr::new(192, 168, 8, 164))]))
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(plans[0].interface, "en7");
+    assert_eq!(plans[0].server, SocketAddrV4::new(uplink_dns, DNS_PORT));
+    assert_eq!(plans[1].interface, "en7");
+    assert_eq!(plans[1].server, SocketAddrV4::new(uplink_gw, DNS_PORT));
+    assert_eq!(plans[2].interface, "en3");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn an_unusable_plan_fails_before_any_packet_is_sent() {
     let resolver = GatewayDnsResolver::new(GatewayDnsConfig {

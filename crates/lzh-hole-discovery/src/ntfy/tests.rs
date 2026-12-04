@@ -41,7 +41,7 @@ fn signed_as(kind: MessageKind, id: RequestId, sequence: u64) -> SignedPayload {
 async fn latest_request_wins_without_merging_replies_or_other_relationships() {
     let (mut transport, handle, mut events) = NtfyTransport::channel(multi_config(2), 8).unwrap();
     let id = |byte| RequestId::from_bytes([byte; 16]);
-    let mut state = ActorState::new(&transport.config, 8, Instant::now());
+    let mut state = ActorState::new(&transport.config, 8, PacingClock::now());
     handle
         .try_publish(relationship(1), signed_as(MessageKind::Request, id(1), 801))
         .unwrap();
@@ -96,14 +96,14 @@ async fn latest_request_wins_without_merging_replies_or_other_relationships() {
     }
     assert_eq!(discarded, vec![id(1), id(4)]);
     assert_eq!(reserved_operations(&state), 0);
-    state.gate.note_start(Instant::now());
+    state.gate.note_start(PacingClock::now()).unwrap();
     assert!(matches!(
         next_host_operation(
             &state.scheduler,
             &state.gate,
             &state.ready_publishes(),
             None,
-            Instant::now()
+            PacingClock::now()
         )
         .unwrap(),
         NextOperation::Wait(_)
@@ -114,7 +114,7 @@ async fn latest_request_wins_without_merging_replies_or_other_relationships() {
 async fn explicit_request_revocation_reaches_full_pending_and_channel_without_touching_reply() {
     let (mut transport, handle, mut events) = NtfyTransport::channel(test_config(), 2).unwrap();
     let id = signed().request_id();
-    let mut state = ActorState::new(&transport.config, 2, Instant::now());
+    let mut state = ActorState::new(&transport.config, 2, PacingClock::now());
     handle.try_publish(relationship(1), signed()).unwrap();
     handle
         .try_publish(relationship(1), signed_as(MessageKind::Reply, id, 801))
@@ -152,7 +152,7 @@ async fn failed_replacement_does_not_revoke_the_admitted_request() {
         ),
         Err(TryPublishError::Full)
     ));
-    let mut state = ActorState::new(&transport.config, 1, Instant::now());
+    let mut state = ActorState::new(&transport.config, 1, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     assert_eq!(state.pending.len(), 1);
     assert!(!state.pending[0].superseded.is_cancelled());
@@ -181,7 +181,7 @@ async fn queued_offer_uses_only_its_pre_signed_normal_alternative_after_margin_e
         handle
             .try_publish_with_fallback(relationship(1), offer.clone(), normal.clone())
             .unwrap();
-        let mut state = ActorState::new(&transport.config, 4, Instant::now());
+        let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
         transport.drain_commands(&mut state).await.unwrap();
         let command = &state.pending[0];
         let wall = |elapsed| UNIX_EPOCH + Duration::from_millis(issue + elapsed);
@@ -219,7 +219,7 @@ async fn closing_an_offer_preserves_reply_id_and_does_not_close_other_or_future_
     handle
         .try_publish_with_fallback(relationship(2), offer.clone(), normal.clone())
         .unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     handle.cancel_offers(relationship(1));
     assert_eq!(state.pending[0].payload_for_publish(wall).unwrap(), &normal);
@@ -263,7 +263,7 @@ async fn actor_refuses_short_offer_without_an_alternative_before_reserving_any_o
     handle
         .try_publish(relationship(1), payload.clone())
         .unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     transport
         .run_publish(&mut state, relationship(1))
@@ -311,11 +311,11 @@ async fn no_offer_alternative_must_preserve_snapshot_correlation_and_advance_seq
 async fn revocation_wakes_a_full_actor_queue_without_waiting_for_the_host_gate() {
     let (mut transport, handle, mut events) = NtfyTransport::channel(test_config(), 1).unwrap();
     handle.try_publish(relationship(1), signed()).unwrap();
-    let mut state = ActorState::new(&transport.config, 1, Instant::now());
+    let mut state = ActorState::new(&transport.config, 1, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     // Consume the enqueue notification; cancellation must supply its own wake.
     handle.changed.notified().await;
-    state.gate.note_start(Instant::now());
+    state.gate.note_start(PacingClock::now()).unwrap();
     handle.cancel_request(relationship(1), signed().request_id());
     let (_lines_tx, mut lines_rx) = mpsc::channel(1);
     tokio::time::timeout(
@@ -369,7 +369,7 @@ async fn revocation_during_durable_pacing_prevents_post_but_never_refunds_host_b
         NtfyTransport::channel_with_pacing_store(test_config(), 4, Box::new(store)).unwrap();
     *shared.lock().unwrap() = Some(handle.clone());
     handle.try_publish(relationship(1), payload).unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     // The store callback revokes after reservation but before any HTTP begins.
     transport
@@ -378,7 +378,7 @@ async fn revocation_during_durable_pacing_prevents_post_but_never_refunds_host_b
         .unwrap();
     assert!(state.pending.is_empty());
     assert_eq!(reserved_operations(&state), 1);
-    assert!(state.gate.remaining(Instant::now()).unwrap() > Duration::from_secs(29));
+    assert!(state.gate.remaining(PacingClock::now()).unwrap() > Duration::from_secs(29));
     assert!(matches!(
         events.try_recv().unwrap(),
         NtfyEvent::PublishFailed { .. }
@@ -454,7 +454,7 @@ async fn final_offer_threshold_crossing_posts_one_fallback_with_one_reservation(
         handle
             .try_publish_with_fallback(relationship(1), offer.clone(), normal.clone())
             .unwrap();
-        let mut state = ActorState::new(&transport.config, 4, Instant::now());
+        let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
         transport.drain_commands(&mut state).await.unwrap();
         transport
             .reserve_operation(
@@ -533,7 +533,7 @@ async fn a_started_http_failure_never_posts_the_fallback() {
     handle
         .try_publish_with_fallback(relationship(1), offer.clone(), normal)
         .unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(3),
@@ -579,7 +579,7 @@ async fn cancellation_between_pre_http_rejection_and_fallback_prevents_post() {
         handle
             .try_publish_with_fallback(relationship(1), offer.clone(), normal)
             .unwrap();
-        let mut state = ActorState::new(&transport.config, 4, Instant::now());
+        let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
         transport.drain_commands(&mut state).await.unwrap();
         let command = state.pending.pop_front().unwrap();
         let mut calls = 0;
@@ -667,11 +667,11 @@ async fn disconnect_preserves_pending_payload_for_explicit_failure_handling() {
     let request_id = payload.request_id();
     handle.try_publish(relationship, payload).unwrap();
 
-    let mut state = ActorState::new(&transport.config, 2, Instant::now());
+    let mut state = ActorState::new(&transport.config, 2, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     assert_eq!(state.pending.len(), 1);
     // The payload is waiting for its host turn, so a disconnect cannot POST it.
-    state.gate.note_start(Instant::now());
+    state.gate.note_start(PacingClock::now()).unwrap();
     state
         .scheduler
         .note_subscribe_started(relationship, Instant::now());
@@ -704,7 +704,15 @@ async fn disconnect_preserves_pending_payload_for_explicit_failure_handling() {
         Some(SubscriptionState::Idle)
     );
     assert_eq!(state.scheduler.failures(&relationship), Some(1));
-    assert!(state.scheduler.next_attempt(&relationship).unwrap() > Instant::now());
+    let now = PacingClock::now();
+    assert!(
+        state
+            .scheduler
+            .next_attempt(&relationship, now)
+            .unwrap()
+            .unwrap()
+            > now.mono
+    );
 }
 
 #[tokio::test]
@@ -714,7 +722,7 @@ async fn response_headers_alone_do_not_enable_publishing() {
         NtfyTransport::channel(single_config(relationship), 4).unwrap();
     handle.try_publish(relationship, signed()).unwrap();
 
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     state
         .scheduler
@@ -742,7 +750,7 @@ async fn response_headers_alone_do_not_enable_publishing() {
         &state.gate,
         &state.ready_publishes(),
         None,
-        Instant::now(),
+        PacingClock::now(),
     )
     .unwrap();
     assert!(
@@ -762,11 +770,11 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
         NtfyTransport::channel(single_config(relationship), 8).unwrap();
     handle.try_publish(relationship, signed()).unwrap();
 
-    let mut state = ActorState::new(&transport.config, 8, Instant::now());
+    let mut state = ActorState::new(&transport.config, 8, PacingClock::now());
     state.budget = OperationBudget::new(1);
     state
         .budget
-        .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+        .reserve(PacingClock::now(), None, NtfyOperation::Subscribe)
         .unwrap();
     transport.drain_commands(&mut state).await.unwrap();
     state
@@ -793,7 +801,14 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
     let ready = state.ready_publishes();
     assert_eq!(ready, vec![relationship]);
     assert_eq!(
-        next_host_operation(&state.scheduler, &state.gate, &ready, None, Instant::now()).unwrap(),
+        next_host_operation(
+            &state.scheduler,
+            &state.gate,
+            &ready,
+            None,
+            PacingClock::now()
+        )
+        .unwrap(),
         NextOperation::Publish(relationship)
     );
     transport
@@ -802,7 +817,7 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
         .unwrap();
 
     assert!(state.pending.is_empty());
-    assert!(state.gate.remaining(Instant::now()).unwrap() > Duration::from_secs(23 * 60 * 60));
+    assert!(state.gate.remaining(PacingClock::now()).unwrap() > Duration::from_secs(23 * 60 * 60));
 
     let mut saw_ready = false;
     let mut saw_budget = false;
@@ -842,7 +857,7 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
         .fail_stream(
             &mut state,
             relationship,
-            Instant::now(),
+            PacingClock::now(),
             "no NDJSON data or keepalive".to_owned(),
         )
         .await
@@ -851,7 +866,7 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
         state.scheduler.state(&relationship),
         Some(SubscriptionState::Idle)
     );
-    assert!(state.gate.remaining(Instant::now()).unwrap() > Duration::from_secs(23 * 60 * 60));
+    assert!(state.gate.remaining(PacingClock::now()).unwrap() > Duration::from_secs(23 * 60 * 60));
 }
 
 #[tokio::test]
@@ -886,10 +901,10 @@ async fn pacing_and_original_reason_survive_actor_recreation_and_smaller_idle_de
         .unwrap();
     assert!(
         restored_budget
-            .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+            .reserve(PacingClock::now(), None, NtfyOperation::Subscribe)
             .is_err()
     );
-    assert!(restored_gate.remaining(Instant::now()).unwrap() > Duration::from_secs(3500));
+    assert!(restored_gate.remaining(PacingClock::now()).unwrap() > Duration::from_secs(3500));
     let event = events.recv().await.unwrap();
     assert!(matches!(
         event,
@@ -940,12 +955,12 @@ async fn missing_snapshot_applies_only_a_persistent_host_cooldown_without_fake_h
     let mut gate = HostGate::default();
     let mut budget = OperationBudget::new(128);
     first.restore_pacing(&mut gate, &mut budget).await.unwrap();
-    let remaining = gate.remaining(Instant::now()).unwrap();
+    let remaining = gate.remaining(PacingClock::now()).unwrap();
     assert!(remaining > Duration::from_secs(29));
     assert!(remaining <= MIN_HOST_INTERVAL);
     assert!(
         budget
-            .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+            .reserve(PacingClock::now(), None, NtfyOperation::Subscribe)
             .is_ok()
     );
     assert!(events.try_recv().is_err());
@@ -958,12 +973,12 @@ async fn missing_snapshot_applies_only_a_persistent_host_cooldown_without_fake_h
         .restore_pacing(&mut restored_gate, &mut restored_budget)
         .await
         .unwrap();
-    let restored = restored_gate.remaining(Instant::now()).unwrap();
+    let restored = restored_gate.remaining(PacingClock::now()).unwrap();
     assert!(restored <= remaining);
     assert!(restored > Duration::from_secs(28));
     assert!(
         restored_budget
-            .reserve(Instant::now(), None, NtfyOperation::Subscribe)
+            .reserve(PacingClock::now(), None, NtfyOperation::Subscribe)
             .is_ok()
     );
     assert!(events.try_recv().is_err());
@@ -1020,24 +1035,29 @@ async fn an_unbound_single_topic_configuration_cannot_create_an_actor() {
 /// now: each subscribe fails and the relationship is due again immediately, so
 /// only the shared gate can bound the operation count.
 fn saturated_operations(relationships: u8, window: Duration) -> usize {
-    let start = Instant::now();
+    let start = PacingClock::now();
     let ids: Vec<RelationshipId> = (1..=relationships).map(relationship).collect();
     let mut scheduler = Scheduler::new(ids.iter().copied(), start);
     let mut gate = HostGate::default();
     let mut now = start;
     let mut operations = 0usize;
-    while now < start + window {
+    while now.mono < start.mono + window {
         match next_host_operation(&scheduler, &gate, &[], None, now).unwrap() {
             NextOperation::Subscribe(relationship) => {
-                gate.note_start(now);
-                scheduler.note_subscribe_started(relationship, now);
+                gate.note_start(now).unwrap();
+                scheduler.note_subscribe_started(relationship, now.mono);
                 scheduler
                     .schedule_reconnect(relationship, now, Duration::ZERO)
                     .unwrap();
                 operations += 1;
-                now += Duration::from_millis(1);
+                now = now.advance(Duration::from_millis(1));
             }
-            NextOperation::Wait(at) => now = at.max(now + Duration::from_millis(1)),
+            NextOperation::Wait(at) => {
+                let step = at
+                    .saturating_duration_since(now.mono)
+                    .max(Duration::from_millis(1));
+                now = now.advance(step);
+            }
             NextOperation::Publish(_) | NextOperation::Idle => break,
         }
     }
@@ -1047,25 +1067,30 @@ fn saturated_operations(relationships: u8, window: Duration) -> usize {
 /// Model a host whose every subscribe fails and whose per-relationship backoff
 /// therefore escalates on its own.
 fn simulated_operations(relationships: u8, window: Duration) -> usize {
-    let start = Instant::now();
+    let start = PacingClock::now();
     let ids: Vec<RelationshipId> = (1..=relationships).map(relationship).collect();
     let mut scheduler = Scheduler::new(ids.iter().copied(), start);
     let mut gate = HostGate::default();
     let mut now = start;
     let mut operations = 0usize;
-    while now < start + window {
+    while now.mono < start.mono + window {
         match next_host_operation(&scheduler, &gate, &[], None, now).unwrap() {
             NextOperation::Subscribe(relationship) => {
-                gate.note_start(now);
-                scheduler.note_subscribe_started(relationship, now);
+                gate.note_start(now).unwrap();
+                scheduler.note_subscribe_started(relationship, now.mono);
                 let failures = scheduler.bump_failures(&relationship);
                 scheduler
                     .schedule_reconnect(relationship, now, reconnect_delay(failures))
                     .unwrap();
                 operations += 1;
-                now += Duration::from_millis(1);
+                now = now.advance(Duration::from_millis(1));
             }
-            NextOperation::Wait(at) => now = at.max(now + Duration::from_millis(1)),
+            NextOperation::Wait(at) => {
+                let step = at
+                    .saturating_duration_since(now.mono)
+                    .max(Duration::from_millis(1));
+                now = now.advance(step);
+            }
             NextOperation::Publish(_) | NextOperation::Idle => break,
         }
     }
@@ -1101,7 +1126,7 @@ fn one_shared_gate_caps_operations_regardless_of_relationship_count() {
 
 #[test]
 fn one_rolling_budget_caps_every_topic_together() {
-    let start = Instant::now();
+    let start = PacingClock::now();
     let ids: Vec<RelationshipId> = (1..=8u8).map(relationship).collect();
     let mut scheduler = Scheduler::new(ids.iter().copied(), start);
     let mut gate = HostGate::default();
@@ -1109,7 +1134,7 @@ fn one_rolling_budget_caps_every_topic_together() {
     let mut now = start;
     let mut reserved = 0usize;
     let mut touched = BTreeSet::new();
-    while now < start + Duration::from_secs(48 * 60 * 60) {
+    while now.mono < start.mono + Duration::from_secs(48 * 60 * 60) {
         match next_host_operation(&scheduler, &gate, &[], None, now).unwrap() {
             NextOperation::Subscribe(relationship) => {
                 if budget
@@ -1120,15 +1145,20 @@ fn one_rolling_budget_caps_every_topic_together() {
                 }
                 reserved += 1;
                 touched.insert(relationship);
-                gate.note_start(now);
-                scheduler.note_subscribe_started(relationship, now);
+                gate.note_start(now).unwrap();
+                scheduler.note_subscribe_started(relationship, now.mono);
                 let failures = scheduler.bump_failures(&relationship);
                 scheduler
                     .schedule_reconnect(relationship, now, reconnect_delay(failures))
                     .unwrap();
-                now += Duration::from_millis(1);
+                now = now.advance(Duration::from_millis(1));
             }
-            NextOperation::Wait(at) => now = at.max(now + Duration::from_millis(1)),
+            NextOperation::Wait(at) => {
+                let step = at
+                    .saturating_duration_since(now.mono)
+                    .max(Duration::from_millis(1));
+                now = now.advance(step);
+            }
             NextOperation::Publish(_) | NextOperation::Idle => break,
         }
     }
@@ -1140,49 +1170,52 @@ fn one_rolling_budget_caps_every_topic_together() {
         touched.len() > 1,
         "the shared gate must still serve several relationships"
     );
-    assert!(now - start >= MIN_HOST_INTERVAL * (DEFAULT_OPERATION_BUDGET - 1));
+    assert!(now.mono - start.mono >= MIN_HOST_INTERVAL * (DEFAULT_OPERATION_BUDGET - 1));
 }
 
 #[test]
 fn one_failing_stream_does_not_raise_another_relationships_backoff() {
-    let start = Instant::now();
+    let start = PacingClock::now();
     let (a, b, c) = (relationship(1), relationship(2), relationship(3));
     let mut scheduler = Scheduler::new([a, b, c], start);
     let mut gate = HostGate::default();
 
     let mut now = start;
     for expected in 1..=5u32 {
-        scheduler.note_subscribe_started(a, now);
+        scheduler.note_subscribe_started(a, now.mono);
         let failures = scheduler.bump_failures(&a);
         assert_eq!(failures, expected);
         scheduler
             .schedule_reconnect(a, now, reconnect_delay(failures))
             .unwrap();
-        gate.note_start(now);
-        now += MIN_HOST_INTERVAL;
+        gate.note_start(now).unwrap();
+        now = now.advance(MIN_HOST_INTERVAL);
     }
 
     assert_eq!(scheduler.failures(&a), Some(5));
     assert_eq!(scheduler.failures(&b), Some(0));
     assert_eq!(scheduler.failures(&c), Some(0));
-    assert_eq!(scheduler.next_attempt(&b), Some(start));
-    assert_eq!(scheduler.next_attempt(&c), Some(start));
+    assert_eq!(scheduler.next_attempt(&b, now).unwrap(), Some(now.mono));
+    assert_eq!(scheduler.next_attempt(&c, now).unwrap(), Some(now.mono));
     assert_eq!(
-        scheduler.next_attempt(&a),
-        Some(start + MIN_HOST_INTERVAL * 4 + reconnect_delay(5))
+        scheduler.next_attempt(&a, now).unwrap(),
+        Some(start.mono + MIN_HOST_INTERVAL * 4 + reconnect_delay(5))
     );
 
     // Only a carries the escalated backoff; b and c are still due at once.
-    assert_eq!(scheduler.due_subscribe(now), Some(b));
+    assert_eq!(scheduler.due_subscribe(now, Duration::ZERO), Some(b));
 
     // They nevertheless queue behind the one shared host gate.
-    let blocked = now - Duration::from_secs(1);
-    gate.note_start(blocked);
+    let blocked = PacingClock::at(
+        now.mono - Duration::from_secs(1),
+        now.wall - Duration::from_secs(1),
+    );
+    gate.note_start(blocked).unwrap();
     match next_host_operation(&scheduler, &gate, &[], None, blocked).unwrap() {
-        NextOperation::Wait(at) => assert_eq!(at, blocked + MIN_HOST_INTERVAL),
+        NextOperation::Wait(at) => assert_eq!(at, blocked.mono + MIN_HOST_INTERVAL),
         other => panic!("the shared gate must serialize every relationship, got {other:?}"),
     }
-    let opened = blocked + MIN_HOST_INTERVAL;
+    let opened = blocked.advance(MIN_HOST_INTERVAL);
     assert_eq!(
         next_host_operation(&scheduler, &gate, &[], None, opened).unwrap(),
         NextOperation::Subscribe(b),
@@ -1286,10 +1319,7 @@ fn config_with_resolver(
 
 /// Operations the rolling budget has already handed out.
 fn reserved_operations(state: &ActorState) -> usize {
-    state
-        .budget
-        .starts_unix_ms(Instant::now(), SystemTime::now())
-        .len()
+    state.budget.starts_unix_ms(PacingClock::now()).len()
 }
 
 #[tokio::test]
@@ -1302,7 +1332,7 @@ async fn a_failed_preflight_resolve_reserves_nothing_and_keeps_the_backoff_flat(
         Box::new(store.clone()),
     )
     .unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     let (lines_tx, _lines_rx) = mpsc::channel::<StreamMessage>(4);
 
     // Four attempts that the old order would have escalated to a 4 minute
@@ -1320,7 +1350,7 @@ async fn a_failed_preflight_resolve_reserves_nothing_and_keeps_the_backoff_flat(
         "an unresolvable name must not spend the rolling budget"
     );
     assert_eq!(
-        state.gate.remaining(Instant::now()).unwrap(),
+        state.gate.remaining(PacingClock::now()).unwrap(),
         Duration::ZERO,
         "a preflight is not a host turn on the shared gate"
     );
@@ -1333,12 +1363,13 @@ async fn a_failed_preflight_resolve_reserves_nothing_and_keeps_the_backoff_flat(
         state.scheduler.state(&relationship),
         Some(SubscriptionState::Idle)
     );
-    let now = Instant::now();
+    let now = PacingClock::now();
     let wait = state
         .scheduler
-        .next_attempt(&relationship)
+        .next_attempt(&relationship, now)
         .unwrap()
-        .saturating_duration_since(now);
+        .unwrap()
+        .saturating_duration_since(now.mono);
     assert!(
         wait <= MIN_HOST_INTERVAL,
         "the relationship must be retried on the ordinary host interval, not {wait:?}"
@@ -1378,7 +1409,7 @@ async fn a_successful_preflight_reserves_durably_and_a_connect_failure_refunds_i
         Box::new(store.clone()),
     )
     .unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     let (lines_tx, _lines_rx) = mpsc::channel::<StreamMessage>(4);
 
     transport
@@ -1391,7 +1422,7 @@ async fn a_successful_preflight_reserves_durably_and_a_connect_failure_refunds_i
     // backoff stay, so a dead network still cannot spin.
     assert_eq!(reserved_operations(&state), 0);
     assert!(
-        state.gate.remaining(Instant::now()).unwrap() > Duration::from_secs(29),
+        state.gate.remaining(PacingClock::now()).unwrap() > Duration::from_secs(29),
         "a reserved operation still takes its turn on the shared gate"
     );
     let saves = store.saves();
@@ -1432,7 +1463,7 @@ async fn a_failed_preflight_resolve_fails_the_publish_without_reserving_an_opera
     let payload = signed();
     let (kind, request_id) = (payload.kind(), payload.request_id());
     handle.try_publish(relationship, payload).unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
 
     transport
@@ -1443,7 +1474,7 @@ async fn a_failed_preflight_resolve_fails_the_publish_without_reserving_an_opera
     assert!(state.pending.is_empty());
     assert_eq!(reserved_operations(&state), 0);
     assert_eq!(
-        state.gate.remaining(Instant::now()).unwrap(),
+        state.gate.remaining(PacingClock::now()).unwrap(),
         Duration::ZERO
     );
     assert!(
@@ -1512,7 +1543,7 @@ async fn a_relationship_share_refusal_never_blocks_the_host_or_another_relations
     let (mut transport, handle, mut events) =
         NtfyTransport::channel_with_pacing_store(multi_config(2), 256, Box::new(store.clone()))
             .unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     let (noisy, quiet) = (relationship(1), relationship(2));
     let mut spent = 0;
     let refusal = loop {
@@ -1533,7 +1564,7 @@ async fn a_relationship_share_refusal_never_blocks_the_host_or_another_relations
     assert_eq!(spent, 104);
     assert!(matches!(refusal, NtfyError::BudgetShareExhausted { .. }));
     assert!(
-        state.gate.remaining(Instant::now()).unwrap() <= MIN_HOST_INTERVAL,
+        state.gate.remaining(PacingClock::now()).unwrap() <= MIN_HOST_INTERVAL,
         "a share refusal must not defer the host gate"
     );
     let last: serde_json::Value = serde_json::from_slice(&store.saves().pop().unwrap()).unwrap();
@@ -1583,7 +1614,7 @@ async fn a_post_whose_connection_is_refused_returns_its_reservation() {
     )
     .unwrap();
     handle.try_publish(relationship(1), signed()).unwrap();
-    let mut state = ActorState::new(&transport.config, 4, Instant::now());
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
     transport.drain_commands(&mut state).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -1602,4 +1633,144 @@ async fn a_post_whose_connection_is_refused_returns_its_reservation() {
         }
     }
     assert!(failed, "the payload is still consumed and reported");
+}
+
+#[test]
+fn system_sleep_expires_reconnect_backoff_and_caps_wait_without_killing_active_streams() {
+    let start = PacingClock::at(
+        Instant::now(),
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+    );
+    let (idle_rel, streaming_rel) = (relationship(1), relationship(2));
+    let mut scheduler = Scheduler::new([idle_rel, streaming_rel], start);
+    let mut gate = HostGate::default();
+
+    scheduler
+        .schedule_reconnect(idle_rel, start, reconnect_delay(16))
+        .unwrap();
+    scheduler.note_subscribed(streaming_rel, start.mono);
+    scheduler.note_announced(streaming_rel, start.mono);
+    gate.defer(start, Duration::from_secs(3_600)).unwrap();
+
+    // Long waits wake in bounded slices so post-sleep wall time is re-checked.
+    assert_eq!(
+        capped_sleep_deadline(start.mono + Duration::from_secs(3_600), start.mono),
+        start.mono + WAKE_RECHECK_INTERVAL
+    );
+
+    // Two hours of clamshell sleep with a brief 2 second DarkWake: both the
+    // 1 hour gate defer and the 15 minute reconnect backoff have elapsed in
+    // wall time, while the healthy streaming subscription is not falsely
+    // expired by DarkWake.
+    let after_sleep = PacingClock::at(
+        start.mono + Duration::from_secs(2),
+        start.wall + Duration::from_secs(2 * 3_600),
+    );
+    assert_eq!(
+        scheduler.expired_idle(after_sleep.mono, SUBSCRIPTION_IDLE_TIMEOUT),
+        None,
+        "brief DarkWake must not tear down an active stream"
+    );
+    assert_eq!(
+        next_host_operation(&scheduler, &gate, &[], None, after_sleep).unwrap(),
+        NextOperation::Subscribe(idle_rel)
+    );
+}
+
+#[tokio::test]
+async fn network_change_drops_half_open_stream_rebuilds_client_and_respects_host_gate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let conn_count = connections.clone();
+    let (opened_tx, mut opened_rx) = mpsc::channel::<usize>(4);
+    let server_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let n = conn_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let body = "{\"event\":\"open\"}\n";
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/x-ndjson\r\n",
+                "Transfer-Encoding: chunked\r\n\r\n",
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            let chunk = format!("{:x}\r\n{body}\r\n", body.len());
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+            let _ = opened_tx.send(n).await;
+            // Keep the first connection silently open like a half-open NAT drop.
+            held.push(socket);
+        }
+    });
+
+    let rel = relationship(1);
+    let (mut transport, handle, _events) =
+        NtfyTransport::channel(single_config(rel).with_loopback_publish_url(port), 4).unwrap();
+    let mut state = ActorState::new(&transport.config, 4, PacingClock::now());
+    let (lines_tx, mut lines_rx) = mpsc::channel::<StreamMessage>(8);
+
+    // Connect stream #1 and verify it becomes announced.
+    transport
+        .start_subscribe(&mut state, rel, &lines_tx)
+        .await
+        .unwrap();
+    assert_eq!(opened_rx.recv().await, Some(1));
+    let first_line = tokio::time::timeout(Duration::from_secs(2), lines_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    transport
+        .handle_stream_message(&mut state, first_line)
+        .await
+        .unwrap();
+    assert!(state.scheduler.publish_ready(&rel));
+
+    // notify_network_changed(false) rebuilds the client without killing the healthy stream.
+    let mut observed_gen = 0u64;
+    handle.notify_network_changed(false);
+    transport
+        .apply_network_change(&mut state, &mut observed_gen)
+        .await
+        .unwrap();
+    assert_eq!(observed_gen, 1);
+    assert!(state.scheduler.publish_ready(&rel));
+
+    // notify_network_changed(true) drops the half-open stream immediately, resets
+    // failures to 0, and leaves HostGate (30s) strictly enforced.
+    state.scheduler.set_failures(&rel, 8);
+    handle.notify_network_changed(true);
+    transport
+        .apply_network_change(&mut state, &mut observed_gen)
+        .await
+        .unwrap();
+    assert_eq!(observed_gen, 2);
+    assert_eq!(state.scheduler.state(&rel), Some(SubscriptionState::Idle));
+    assert_eq!(state.scheduler.failures(&rel), Some(0));
+    assert!(matches!(
+        next_host_operation(
+            &state.scheduler,
+            &state.gate,
+            &[],
+            state.last,
+            PacingClock::now()
+        )
+        .unwrap(),
+        NextOperation::Wait(_)
+    ));
+    // Once the 30s HostGate clears (simulated via PacingClock), it reconnects cleanly.
+    let after_gate = PacingClock::now().advance(MIN_HOST_INTERVAL);
+    assert_eq!(
+        next_host_operation(&state.scheduler, &state.gate, &[], state.last, after_gate).unwrap(),
+        NextOperation::Subscribe(rel)
+    );
+
+    handle.cancel();
+    server_task.abort();
+    assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

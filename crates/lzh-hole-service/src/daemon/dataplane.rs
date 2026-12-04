@@ -62,6 +62,7 @@ impl Daemon {
             self.handle_stun(id, packet, metadata);
             return;
         }
+        let now_ms = self.wall_unix_ms();
         let Some(engines) = &mut self.engines else {
             self.record_drop("engine_unavailable", 1);
             return;
@@ -71,7 +72,7 @@ impl Daemon {
         // never reject a frame the engine would have admitted, and a datagram
         // aimed at a relationship this node does not hold never perturbs any
         // other peer's replay or session state.
-        match engines.dispatch(id, endpoint(metadata.source), packet, now_unix_ms()) {
+        match engines.dispatch(id, endpoint(metadata.source), packet, now_ms) {
             Inbound::Delivered(relationship) => {
                 if let Some(peer) = self.peers.get_mut(&relationship) {
                     peer.bytes.udp_rx = peer.bytes.udp_rx.saturating_add(size as u64);
@@ -107,11 +108,12 @@ impl Daemon {
         };
         self.bytes.tun_rx = self.bytes.tun_rx.saturating_add(size as u64);
         let packet = &buffer[..size];
+        let now_ms = self.wall_unix_ms();
         let Some(engines) = &mut self.engines else {
             self.record_drop("engine_unavailable", 1);
             return;
         };
-        match engines.send_ipv4(packet, now_unix_ms()) {
+        match engines.send_ipv4(packet, now_ms) {
             Ok(relationship) => {
                 if let Some(peer) = self.peers.get_mut(&relationship) {
                     peer.bytes.tun_rx = peer.bytes.tun_rx.saturating_add(size as u64);
@@ -123,7 +125,13 @@ impl Daemon {
                 // engine. Everything else is the owning engine's own verdict.
                 let (relationship, reason) = match error {
                     MeshSendError::NoPeerForDestination(_) => (None, "unroutable"),
-                    MeshSendError::Malformed => (None, "invalid_local_ipv4"),
+                    MeshSendError::Malformed => {
+                        if packet.first().is_some_and(|first| (first >> 4) == 6) {
+                            (None, "utun_ipv6")
+                        } else {
+                            (None, "invalid_local_ipv4")
+                        }
+                    }
                     MeshSendError::Peer(send) => (None, send_reason(send)),
                 };
                 self.drop_for(relationship, reason, 1);
@@ -140,12 +148,12 @@ impl Daemon {
             let Some((relationship, frame)) = next else {
                 break;
             };
-            let Some(socket) = self.transports.get(frame.transport) else {
+            if self.transports.get(frame.transport).is_none() {
                 self.drop_for(Some(relationship), "no_socket", 1);
                 continue;
-            };
+            }
             let target = socket_addr(frame.target);
-            match socket.socket.try_send_to(&frame.bytes, target) {
+            match self.send_on_transport(frame.transport, &frame.bytes, target) {
                 Ok(written) if written == frame.bytes.len() => {
                     self.bytes.udp_tx = self.bytes.udp_tx.saturating_add(written as u64);
                     if let Some(peer) = self.peers.get_mut(&relationship) {

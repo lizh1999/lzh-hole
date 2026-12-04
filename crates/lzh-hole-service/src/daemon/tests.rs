@@ -1422,7 +1422,7 @@ async fn a_second_live_request_within_five_minutes_gets_no_reply() {
         8,
     )
     .unwrap();
-    daemon.ntfy_handle = Some(handle);
+    daemon.ntfy_handle = Some(DaemonNtfyHandle::Real(handle));
     let base = daemon.monotonic_ms();
     daemon.public.add_transport(2, two_stun_servers(), base);
     answer_stun(&mut daemon, 2, 1, 51_000, base);

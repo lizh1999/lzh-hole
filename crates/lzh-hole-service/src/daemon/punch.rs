@@ -169,6 +169,18 @@ impl PunchSockets {
     ///
     /// A partial failure closes whatever was already opened, so a failed
     /// attempt never leaves descriptors behind.
+    #[cfg(test)]
+    pub fn open_logical(
+        &mut self,
+        ids: &mut TransportIds,
+        relationship: RelationshipId,
+        interface: &str,
+        address: Ipv4Addr,
+        count: usize,
+    ) -> io::Result<()> {
+        self.open_with_bind(ids, relationship, interface, address, count, true)
+    }
+
     pub fn open(
         &mut self,
         ids: &mut TransportIds,
@@ -176,6 +188,18 @@ impl PunchSockets {
         interface: &str,
         address: Ipv4Addr,
         count: usize,
+    ) -> io::Result<()> {
+        self.open_with_bind(ids, relationship, interface, address, count, false)
+    }
+
+    fn open_with_bind(
+        &mut self,
+        ids: &mut TransportIds,
+        relationship: RelationshipId,
+        interface: &str,
+        address: Ipv4Addr,
+        count: usize,
+        logical_lo0: bool,
     ) -> io::Result<()> {
         if !self.sockets.is_empty() {
             return Err(io::Error::other("punch sockets already open"));
@@ -191,7 +215,12 @@ impl PunchSockets {
                     return Err(error);
                 }
             };
-            let socket = match AsyncPhysicalSocket::open(interface, address, 0) {
+            let opened = if logical_lo0 {
+                AsyncPhysicalSocket::open("lo0", Ipv4Addr::LOCALHOST, 0)
+            } else {
+                AsyncPhysicalSocket::open(interface, address, 0)
+            };
+            let socket = match opened {
                 Ok(socket) => socket,
                 Err(error) => {
                     self.close_all();
@@ -629,7 +658,7 @@ impl Daemon {
         if snapshot.session_id.is_some() || snapshot.selected_path.is_some() {
             return Err(PunchBlock::HealthyPath);
         }
-        if peer.ntfy.waiting() {
+        if peer.ntfy.waiting_at(now_ms) {
             return Err(PunchBlock::NtfyBlocked);
         }
         if now_ms < self.next_attempt_ms(relationship) {
@@ -652,6 +681,9 @@ impl Daemon {
             _ => return Err(PunchBlock::MappingUnknown),
         };
 
+        if role == PunchRole::Hard && self.ntfy_handle.is_some() && !peer.ntfy.subscribed {
+            return Err(PunchBlock::NtfyBlocked);
+        }
         if role == PunchRole::Easy
             && (peer.peer_record_flags & lzh_hole_discovery::record::FLAG_PUNCH_OFFER == 0
                 || peer.peer_record_expires_ms <= now_ms.saturating_add(PUNCH_DEADLINE_MS))
@@ -696,18 +728,38 @@ impl Daemon {
         // together. Exposing one without the other would let an operator
         // silently disable punching.
         let hard_sockets = PUNCH_HARD_SOCKETS;
-        if plan.role == PunchRole::Hard
-            && let Err(error) = self.punch_sockets.open(
+        if plan.role == PunchRole::Hard {
+            #[cfg(test)]
+            let open_res = if self.mock_topology.is_some() {
+                self.punch_sockets.open_logical(
+                    &mut self.transport_ids,
+                    relationship,
+                    &plan.interface,
+                    plan.address,
+                    hard_sockets,
+                )
+            } else {
+                self.punch_sockets.open(
+                    &mut self.transport_ids,
+                    relationship,
+                    &plan.interface,
+                    plan.address,
+                    hard_sockets,
+                )
+            };
+            #[cfg(not(test))]
+            let open_res = self.punch_sockets.open(
                 &mut self.transport_ids,
                 relationship,
                 &plan.interface,
                 plan.address,
                 hard_sockets,
-            )
-        {
-            self.note_punch_failure(relationship, format!("punch sockets: {error}"));
-            self.schedule_punch_retry(relationship, now_ms);
-            return;
+            );
+            if let Err(error) = open_res {
+                self.note_punch_failure(relationship, format!("punch sockets: {error}"));
+                self.schedule_punch_retry(relationship, now_ms);
+                return;
+            }
         }
 
         let Some(peer) = self.peers.get(&relationship) else {
@@ -769,21 +821,33 @@ impl Daemon {
         self.refresh_public_requests();
     }
 
-    /// The interface and address a punch should originate from.
+    /// The interface and address a punch should originate from, preferring
+    /// routed sockets with zero consecutive STUN timeouts.
     fn punch_origin(&self, local: MappingBehavior) -> Option<(TransportId, String, Ipv4Addr)> {
-        self.transports.iter().find_map(|socket| {
-            let profile = self.public.mapping_behavior(socket.id.0);
-            // A hard side must punch from a socket that is itself hard;
-            // an easy side from one that is itself easy. Anything else would
-            // make the role decision a lie.
-            let matches_role = match local {
-                MappingBehavior::EndpointDependent => {
-                    profile.mapping == MappingBehavior::EndpointDependent
+        self.transports
+            .iter()
+            .filter(|socket| {
+                let profile = self.public.mapping_behavior(socket.id.0);
+                // A hard side must punch from a socket that is itself hard;
+                // an easy side from one that is itself easy. Anything else would
+                // make the role decision a lie.
+                match local {
+                    MappingBehavior::EndpointDependent => {
+                        profile.mapping == MappingBehavior::EndpointDependent
+                    }
+                    _ => profile.mapping == MappingBehavior::EndpointIndependent,
                 }
-                _ => profile.mapping == MappingBehavior::EndpointIndependent,
-            };
-            matches_role.then(|| (socket.id, socket.interface.clone(), *socket.local.ip()))
-        })
+            })
+            .min_by_key(|socket| {
+                (
+                    !self.routed_interfaces.contains(&socket.interface_index),
+                    self.public
+                        .consecutive_timeouts(socket.id.0)
+                        .unwrap_or(u32::MAX),
+                    socket.id,
+                )
+            })
+            .map(|socket| (socket.id, socket.interface.clone(), *socket.local.ip()))
     }
 
     fn note_punch_failure(&mut self, relationship: RelationshipId, reason: String) {
@@ -1025,6 +1089,21 @@ impl Daemon {
             return;
         }
         let interface = socket.interface.clone();
+        #[cfg(test)]
+        let outcome = if self.mock_topology.is_some() {
+            let ifindex = self
+                .topology
+                .iter()
+                .find(|entry| entry.interface.name == interface)
+                .map(|entry| entry.interface.index)
+                .unwrap_or(1);
+            let addr = self.punch_sockets.address();
+            self.transports
+                .adopt_logical(id, interface, ifindex, addr, socket.socket)
+        } else {
+            self.transports.adopt(id, interface, socket.socket)
+        };
+        #[cfg(not(test))]
         let outcome = self.transports.adopt(id, interface, socket.socket);
         match outcome {
             Ok(()) => {
@@ -1143,7 +1222,11 @@ impl Daemon {
     ///
     /// Hard slot zero is not the easy data socket, and no relationship may ever
     /// resolve another relationship's slot.
-    fn punch_transport(&self, relationship: RelationshipId, slot: u16) -> Option<TransportId> {
+    pub(super) fn punch_transport(
+        &self,
+        relationship: RelationshipId,
+        slot: u16,
+    ) -> Option<TransportId> {
         let attempt = self
             .punch
             .as_ref()
@@ -1208,13 +1291,7 @@ impl Daemon {
             }
             self.punch_bucket.take(1);
             let target = SocketAddrV4::new(frame.target.ip, frame.target.port);
-            let socket = self.punch_transport(owner, frame.slot).and_then(|id| {
-                self.punch_sockets
-                    .get(id)
-                    .map(|socket| &socket.socket)
-                    .or_else(|| self.transports.get(id).map(|socket| &socket.socket))
-            });
-            let sent = socket.is_some_and(|socket| matches!(socket.try_send_to(&frame.bytes, target), Ok(size) if size == frame.bytes.len()));
+            let sent = self.send_on_punch(owner, frame.slot, &frame.bytes, target);
             if sent {
                 self.bytes.udp_tx = self.bytes.udp_tx.saturating_add(frame.bytes.len() as u64);
                 if let Some(peer) = self.peers.get_mut(&owner) {

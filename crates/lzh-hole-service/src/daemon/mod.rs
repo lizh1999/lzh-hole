@@ -79,6 +79,11 @@ const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_RETRY: Duration = Duration::from_secs(5);
 const INTERFACE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_OWN_MAPPINGS: usize = 8;
+/// Wall-vs-monotonic clock drift threshold treated as system sleep/wake.
+const SLEEP_WAKE_THRESHOLD: Duration = Duration::from_secs(15);
+/// Long sleep threshold where volatile NAT mappings and samples are cleared
+/// even if the physical interface/IP stayed identical.
+const LONG_SLEEP_THRESHOLD: Duration = Duration::from_secs(30);
 const NTFY_CHANNEL_CAPACITY: usize = 16;
 /// Attempts at creating utun and its peer routes before startup fails. A
 /// boot-time race (the kernel briefly refusing a fresh route) clears within
@@ -282,7 +287,7 @@ async fn run_async(
         (None, None, None)
     };
     daemon.ntfy_events = ntfy_events;
-    daemon.ntfy_handle = ntfy_handle;
+    daemon.ntfy_handle = ntfy_handle.map(DaemonNtfyHandle::Real);
     daemon.ntfy_task = ntfy_task;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -355,6 +360,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn now_unix_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -421,9 +427,15 @@ struct Daemon {
 
     interface_failures: BTreeMap<String, u64>,
     topology: Vec<InterfacePrefixes>,
+    routed_interfaces: std::collections::BTreeSet<u32>,
+    network_fingerprint: BTreeMap<String, (Option<Ipv4Addr>, Vec<Ipv4Addr>)>,
     lan_scopes: BTreeMap<u32, LanScope>,
     next_scope_generation: u64,
-    clock: Instant,
+    clock: DaemonClock,
+    #[cfg(test)]
+    mock_topology: Option<std::sync::Arc<std::sync::Mutex<MockTopology>>>,
+    #[cfg(test)]
+    sim_tx: Option<Vec<SimSentDatagram>>,
     mdns: Option<MdnsClient>,
     mdns_operations: BTreeMap<OperationId, MdnsOperation>,
     next_mdns_retry: Instant,
@@ -437,7 +449,7 @@ struct Daemon {
     route_status: ComponentStatus,
     /// One ntfy actor for the whole node.
     ntfy_events: Option<mpsc::Receiver<NtfyEvent>>,
-    ntfy_handle: Option<NtfyHandle>,
+    ntfy_handle: Option<DaemonNtfyHandle>,
     ntfy_task: Option<JoinHandle<Result<(), NtfyError>>>,
     next_interface_check: Instant,
     bytes: ByteCounters,
@@ -661,9 +673,15 @@ impl Daemon {
             promoted_transports: BTreeMap::new(),
             interface_failures: BTreeMap::new(),
             topology: Vec::new(),
+            routed_interfaces: std::collections::BTreeSet::new(),
+            network_fingerprint: BTreeMap::new(),
             lan_scopes: BTreeMap::new(),
             next_scope_generation: 1,
-            clock: now,
+            clock: DaemonClock::new(now),
+            #[cfg(test)]
+            mock_topology: None,
+            #[cfg(test)]
+            sim_tx: None,
             mdns: None,
             mdns_operations: BTreeMap::new(),
             next_mdns_retry: now,
@@ -792,20 +810,23 @@ impl Daemon {
                 LoopEvent::Ntfy(Some(event)) => self.handle_ntfy(event).await,
                 LoopEvent::Udp(udp) => self.handle_udp(udp).await,
                 LoopEvent::Punch(punch) => {
-                    let now_ms = now_unix_ms();
+                    let now_ms = self.wall_unix_ms();
                     self.handle_punch_udp(punch, now_ms);
                 }
                 LoopEvent::Mdns(event) => self.handle_mdns(event),
                 LoopEvent::Tun(tun) => self.handle_tun(tun).await,
             }
             self.drain_engine().await;
-            let now_ms = now_unix_ms();
+            let now_ms = self.wall_unix_ms();
             self.drain_punch(now_ms).await;
         }
     }
 
     async fn housekeeping(&mut self) {
-        let now_ms = now_unix_ms();
+        let (now, now_ms, sleep_gap) = self.clock.sample();
+        if self.network_enabled && sleep_gap >= SLEEP_WAKE_THRESHOLD {
+            self.on_system_wake(sleep_gap);
+        }
         if let Some(engines) = &mut self.engines {
             engines.tick(now_ms);
         }
@@ -813,7 +834,6 @@ impl Daemon {
         // enforces that and records why it declined.
         self.maybe_start_punch(now_ms);
         self.drive_punch(now_ms);
-        let now = self.monotonic_ms();
         self.public.expire_sockets(now);
         let mut updates = Vec::new();
         for (relationship, peer) in &mut self.peers {
@@ -837,8 +857,8 @@ impl Daemon {
         self.apply_tagged_updates(updates);
         self.registry.expire(now);
         self.refresh_public_requests();
-        if self.network_enabled && Instant::now() >= self.next_interface_check {
-            self.next_interface_check = Instant::now() + INTERFACE_CHECK_INTERVAL;
+        if self.network_enabled && self.clock.mono_now() >= self.next_interface_check {
+            self.next_interface_check = self.clock.mono_now() + INTERFACE_CHECK_INTERVAL;
             self.refresh_network();
         }
         self.ensure_mdns();
@@ -857,8 +877,340 @@ impl Daemon {
     }
 
     fn monotonic_ms(&self) -> u64 {
-        self.clock.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        self.clock.monotonic_ms()
     }
+
+    fn wall_unix_ms(&self) -> u64 {
+        self.clock.wall_unix_ms()
+    }
+
+    fn wall_unix_us(&self) -> u64 {
+        self.clock.wall_unix_us()
+    }
+
+    fn send_on_transport(
+        &mut self,
+        id: TransportId,
+        bytes: &[u8],
+        target: SocketAddrV4,
+    ) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if let Some(sim_tx) = &mut self.sim_tx {
+            sim_tx.push(SimSentDatagram {
+                transport: id,
+                slot: None,
+                target,
+                bytes: bytes.to_vec(),
+            });
+            return Ok(bytes.len());
+        }
+        let Some(socket) = self.transports.get(id) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "transport disappeared",
+            ));
+        };
+        socket.socket.try_send_to(bytes, target)
+    }
+
+    fn send_on_punch(
+        &mut self,
+        owner: RelationshipId,
+        slot: u16,
+        bytes: &[u8],
+        target: SocketAddrV4,
+    ) -> bool {
+        let Some(id) = self.punch_transport(owner, slot) else {
+            return false;
+        };
+        #[cfg(test)]
+        if let Some(sim_tx) = &mut self.sim_tx {
+            sim_tx.push(SimSentDatagram {
+                transport: id,
+                slot: Some(slot),
+                target,
+                bytes: bytes.to_vec(),
+            });
+            return true;
+        }
+        let socket = self
+            .punch_sockets
+            .get(id)
+            .map(|socket| &socket.socket)
+            .or_else(|| self.transports.get(id).map(|socket| &socket.socket));
+        socket.is_some_and(
+            |socket| matches!(socket.try_send_to(bytes, target), Ok(size) if size == bytes.len()),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DaemonClock {
+    last_mono: Instant,
+    last_wall: SystemTime,
+    effective_ms: u64,
+    #[cfg(test)]
+    mono_offset: Duration,
+    #[cfg(test)]
+    wall_offset: Duration,
+}
+
+impl DaemonClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_mono: now,
+            last_wall: SystemTime::now(),
+            effective_ms: 0,
+            #[cfg(test)]
+            mono_offset: Duration::ZERO,
+            #[cfg(test)]
+            wall_offset: Duration::ZERO,
+        }
+    }
+
+    fn mono_now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            self.last_mono.max(Instant::now() + self.mono_offset)
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    fn wall_now(&self) -> SystemTime {
+        #[cfg(test)]
+        {
+            SystemTime::now() + self.wall_offset
+        }
+        #[cfg(not(test))]
+        {
+            SystemTime::now()
+        }
+    }
+
+    fn wall_unix_ms(&self) -> u64 {
+        self.wall_now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    }
+
+    fn wall_unix_us(&self) -> u64 {
+        self.wall_now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_micros().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        let extra = self
+            .mono_now()
+            .saturating_duration_since(self.last_mono)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        self.effective_ms.saturating_add(extra)
+    }
+
+    fn sample(&mut self) -> (u64, u64, Duration) {
+        let mono = self.mono_now();
+        let wall = self.wall_now();
+        let mono_delta = mono.saturating_duration_since(self.last_mono);
+        let wall_delta = wall
+            .duration_since(self.last_wall)
+            .unwrap_or(Duration::ZERO);
+        let sleep_gap = wall_delta.saturating_sub(mono_delta);
+        let effective_delta = mono_delta.max(wall_delta);
+        self.effective_ms = self
+            .effective_ms
+            .saturating_add(effective_delta.as_millis().min(u128::from(u64::MAX)) as u64);
+        self.last_mono = mono;
+        self.last_wall = wall;
+        (self.effective_ms, self.wall_unix_ms(), sleep_gap)
+    }
+
+    #[cfg(test)]
+    fn advance(&mut self, wall: Duration, mono: Duration) {
+        self.wall_offset = self.wall_offset.saturating_add(wall);
+        self.mono_offset = self.mono_offset.saturating_add(mono);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum DaemonNtfyHandle {
+    Real(NtfyHandle),
+    #[cfg(test)]
+    Sim(std::sync::Arc<std::sync::Mutex<SimNtfyPort>>),
+}
+
+impl DaemonNtfyHandle {
+    pub(super) fn budget_usage(&self) -> lzh_hole_discovery::BudgetUsage {
+        match self {
+            DaemonNtfyHandle::Real(handle) => handle.budget_usage(),
+            #[cfg(test)]
+            DaemonNtfyHandle::Sim(sim) => sim.lock().expect("sim ntfy lock").usage.clone(),
+        }
+    }
+
+    pub(super) fn try_publish(
+        &self,
+        relationship: RelationshipId,
+        payload: SignedPayload,
+    ) -> Result<(), lzh_hole_discovery::TryPublishError> {
+        match self {
+            DaemonNtfyHandle::Real(handle) => handle.try_publish(relationship, payload),
+            #[cfg(test)]
+            DaemonNtfyHandle::Sim(sim) => {
+                sim.lock()
+                    .expect("sim ntfy lock")
+                    .enqueue(relationship, payload, None)
+            }
+        }
+    }
+
+    pub(super) fn try_publish_with_fallback(
+        &self,
+        relationship: RelationshipId,
+        offer: SignedPayload,
+        fallback: SignedPayload,
+    ) -> Result<(), lzh_hole_discovery::TryPublishError> {
+        match self {
+            DaemonNtfyHandle::Real(handle) => {
+                handle.try_publish_with_fallback(relationship, offer, fallback)
+            }
+            #[cfg(test)]
+            DaemonNtfyHandle::Sim(sim) => {
+                sim.lock()
+                    .expect("sim ntfy lock")
+                    .enqueue(relationship, offer, Some(fallback))
+            }
+        }
+    }
+
+    pub(super) fn cancel_request(&self, relationship: RelationshipId, id: RequestId) {
+        match self {
+            DaemonNtfyHandle::Real(handle) => handle.cancel_request(relationship, id),
+            #[cfg(test)]
+            DaemonNtfyHandle::Sim(sim) => sim
+                .lock()
+                .expect("sim ntfy lock")
+                .cancel_request(relationship, id),
+        }
+    }
+
+    pub(super) fn cancel_offers(&self, relationship: RelationshipId) {
+        match self {
+            DaemonNtfyHandle::Real(handle) => handle.cancel_offers(relationship),
+            #[cfg(test)]
+            DaemonNtfyHandle::Sim(sim) => sim
+                .lock()
+                .expect("sim ntfy lock")
+                .cancel_offers(relationship),
+        }
+    }
+
+    pub(super) fn notify_network_changed(&self, reconnect_streams: bool) {
+        match self {
+            DaemonNtfyHandle::Real(handle) => handle.notify_network_changed(reconnect_streams),
+            #[cfg(test)]
+            DaemonNtfyHandle::Sim(sim) => {
+                sim.lock()
+                    .expect("sim ntfy lock")
+                    .notify_network_changed(reconnect_streams);
+            }
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        match self {
+            DaemonNtfyHandle::Real(handle) => handle.cancel(),
+            #[cfg(test)]
+            DaemonNtfyHandle::Sim(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(super) struct SimQueuedPublish {
+    pub relationship: RelationshipId,
+    pub payload: SignedPayload,
+    pub fallback: Option<SignedPayload>,
+    pub offer_cancelled: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct SimNtfyPort {
+    pub usage: lzh_hole_discovery::BudgetUsage,
+    pub queued: Vec<SimQueuedPublish>,
+    pub cancelled_requests: Vec<(RelationshipId, RequestId)>,
+    pub network_changes: Vec<bool>,
+    pub stream_dead: bool,
+    pub client_rebuilds: u32,
+}
+
+#[cfg(test)]
+impl SimNtfyPort {
+    fn enqueue(
+        &mut self,
+        relationship: RelationshipId,
+        payload: SignedPayload,
+        fallback: Option<SignedPayload>,
+    ) -> Result<(), lzh_hole_discovery::TryPublishError> {
+        self.queued.push(SimQueuedPublish {
+            relationship,
+            payload,
+            fallback,
+            offer_cancelled: false,
+        });
+        Ok(())
+    }
+
+    fn cancel_request(&mut self, relationship: RelationshipId, id: RequestId) {
+        self.cancelled_requests.push((relationship, id));
+        self.queued.retain(|item| {
+            !(item.relationship == relationship
+                && item.payload.kind() == lzh_hole_discovery::MessageKind::Request
+                && item.payload.request_id() == id)
+        });
+    }
+
+    fn cancel_offers(&mut self, relationship: RelationshipId) {
+        for item in &mut self.queued {
+            if item.relationship == relationship {
+                item.offer_cancelled = true;
+            }
+        }
+    }
+
+    fn notify_network_changed(&mut self, reconnect_streams: bool) {
+        self.network_changes.push(reconnect_streams);
+        self.client_rebuilds += 1;
+        if reconnect_streams {
+            self.stream_dead = false;
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(super) struct SimSentDatagram {
+    pub transport: TransportId,
+    pub slot: Option<u16>,
+    pub target: SocketAddrV4,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+pub(super) struct MockTopology {
+    pub snapshots: Vec<InterfacePrefixes>,
+    pub routed: std::collections::BTreeSet<u32>,
+    pub gateways: BTreeMap<String, Ipv4Addr>,
+    pub dhcp_dns: BTreeMap<String, Vec<Ipv4Addr>>,
+    pub route_sources: BTreeMap<Ipv4Addr, std::collections::BTreeSet<(u32, Ipv4Addr)>>,
 }
 
 enum LoopEvent {
@@ -901,5 +1253,7 @@ async fn next_ntfy(events: &mut Option<mpsc::Receiver<NtfyEvent>>) -> Option<Ntf
     }
 }
 
+#[cfg(test)]
+mod sim_tests;
 #[cfg(test)]
 mod tests;

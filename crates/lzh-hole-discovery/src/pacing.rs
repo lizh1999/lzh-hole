@@ -87,66 +87,156 @@ pub(crate) fn reconnect_delay(failures: u32) -> Duration {
         .min(MAX_RECONNECT_DELAY)
 }
 
+/// Dual-clock sample pairing the process monotonic clock with the system wall
+/// clock.
+///
+/// On macOS `Instant` (`CLOCK_UPTIME_RAW`) stops advancing while the machine is
+/// asleep, whereas ntfy's rolling 24 hour window, `Retry-After` deadlines and
+/// the 30 second host interval all elapse in real time. Taking the larger of
+/// monotonic and wall-clock elapsed time lets system sleep advance rolling-window
+/// expiry and cooldowns without letting a backward wall-clock jump rewind them
+/// or shift persisted timestamps into the future.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PacingClock {
+    pub(crate) mono: Instant,
+    pub(crate) wall: SystemTime,
+}
+
+impl PacingClock {
+    pub(crate) fn now() -> Self {
+        Self {
+            mono: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn at(mono: Instant, wall: SystemTime) -> Self {
+        Self { mono, wall }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance(self, delta: Duration) -> Self {
+        Self {
+            mono: self.mono + delta,
+            wall: self.wall + delta,
+        }
+    }
+}
+
+/// Deadline that elapses once either the monotonic clock or the wall clock has
+/// advanced by the requested delay.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PacingDeadline {
+    mono: Instant,
+    wall: SystemTime,
+}
+
+impl PacingDeadline {
+    pub(crate) fn ready(now: PacingClock) -> Self {
+        Self {
+            mono: now.mono,
+            wall: now.wall,
+        }
+    }
+
+    pub(crate) fn after(now: PacingClock, delay: Duration) -> Result<Self, NtfyError> {
+        Ok(Self {
+            mono: now
+                .mono
+                .checked_add(delay)
+                .ok_or(NtfyError::ScheduleOverflow)?,
+            wall: now
+                .wall
+                .checked_add(delay)
+                .ok_or(NtfyError::ScheduleOverflow)?,
+        })
+    }
+
+    pub(crate) fn remaining(self, now: PacingClock) -> Duration {
+        let mono_rem = self.mono.saturating_duration_since(now.mono);
+        let wall_rem = self.wall.duration_since(now.wall).unwrap_or(Duration::ZERO);
+        mono_rem.min(wall_rem)
+    }
+
+    pub(crate) fn ready_at(self, now: PacingClock) -> Result<Instant, NtfyError> {
+        now.mono
+            .checked_add(self.remaining(now))
+            .ok_or(NtfyError::ScheduleOverflow)
+    }
+
+    pub(crate) fn order_key(self, now: PacingClock) -> (Duration, Instant) {
+        (self.remaining(now), self.mono)
+    }
+
+    fn max_at(self, other: Self, now: PacingClock) -> Self {
+        if other.remaining(now) >= self.remaining(now) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// Per-host operation gate shared by the initial subscribe, reconnects and posts.
 #[derive(Debug, Default)]
 pub(crate) struct HostGate {
-    last_start: Option<Instant>,
-    not_before: Option<Instant>,
+    interval: Option<PacingDeadline>,
+    not_before: Option<PacingDeadline>,
 }
 
 impl HostGate {
-    pub(crate) fn ready_at(&self, now: Instant) -> Result<Instant, NtfyError> {
-        let interval_at = match self.last_start {
-            Some(last) => Some(
-                last.checked_add(MIN_HOST_INTERVAL)
-                    .ok_or(NtfyError::ScheduleOverflow)?,
-            ),
-            None => None,
-        };
-        Ok(interval_at
-            .into_iter()
-            .chain(self.not_before)
-            .fold(now, Instant::max))
+    pub(crate) fn remaining(&self, now: PacingClock) -> Result<Duration, NtfyError> {
+        let interval = self.interval.map_or(Duration::ZERO, |d| d.remaining(now));
+        let deferred = self.not_before.map_or(Duration::ZERO, |d| d.remaining(now));
+        let delay = interval.max(deferred);
+        let _ = now
+            .mono
+            .checked_add(delay)
+            .ok_or(NtfyError::ScheduleOverflow)?;
+        Ok(delay)
     }
 
-    pub(crate) fn note_start(&mut self, now: Instant) {
-        self.last_start = Some(now);
+    pub(crate) fn ready_at(&self, now: PacingClock) -> Result<Instant, NtfyError> {
+        now.mono
+            .checked_add(self.remaining(now)?)
+            .ok_or(NtfyError::ScheduleOverflow)
     }
 
-    pub(crate) fn defer(&mut self, now: Instant, delay: Duration) -> Result<(), NtfyError> {
-        let at = now.checked_add(delay).ok_or(NtfyError::ScheduleOverflow)?;
-        self.not_before = Some(self.not_before.map_or(at, |old| old.max(at)));
+    pub(crate) fn note_start(&mut self, now: PacingClock) -> Result<(), NtfyError> {
+        self.interval = Some(PacingDeadline::after(now, MIN_HOST_INTERVAL)?);
         Ok(())
     }
 
-    pub(crate) fn remaining(&self, now: Instant) -> Result<Duration, NtfyError> {
-        Ok(self.ready_at(now)?.saturating_duration_since(now))
+    pub(crate) fn defer(&mut self, now: PacingClock, delay: Duration) -> Result<(), NtfyError> {
+        let next = PacingDeadline::after(now, delay)?;
+        self.not_before = Some(match self.not_before {
+            Some(old) => old.max_at(next, now),
+            None => next,
+        });
+        Ok(())
     }
 
     pub(crate) fn restore(
         &mut self,
         not_before_unix_ms: Option<u64>,
-        now: Instant,
-        wall_now: SystemTime,
+        now: PacingClock,
     ) -> Result<(), NtfyError> {
         if let Some(value) = not_before_unix_ms {
             let at = UNIX_EPOCH + Duration::from_millis(value);
-            let delay = at.duration_since(wall_now).unwrap_or(Duration::ZERO);
+            let delay = at.duration_since(now.wall).unwrap_or(Duration::ZERO);
             self.defer(now, delay)?;
         }
         Ok(())
     }
 
-    pub(crate) fn not_before_unix_ms(
-        &self,
-        now: Instant,
-        wall_now: SystemTime,
-    ) -> Result<Option<u64>, NtfyError> {
+    pub(crate) fn not_before_unix_ms(&self, now: PacingClock) -> Result<Option<u64>, NtfyError> {
         let delay = self.remaining(now)?;
         if delay.is_zero() {
             return Ok(None);
         }
-        let at = wall_now
+        let at = now
+            .wall
             .checked_add(delay)
             .ok_or(NtfyError::ScheduleOverflow)?;
         Ok(Some(unix_ms(at)))
@@ -166,13 +256,32 @@ pub(crate) enum BudgetRefusal {
     Share { retry_after: Duration },
 }
 
+/// Token identifying one live reservation for [`OperationBudget::refund`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reservation(u64);
+
 #[derive(Debug, Clone, Copy)]
 struct OperationStart {
-    at: Instant,
+    id: Option<Reservation>,
+    anchor: Instant,
+    /// Elapsed age already accumulated before `anchor` when loaded from disk,
+    /// so short post-reboot uptimes never clamp `Instant::checked_sub` to zero.
+    prior_age: Duration,
+    wall: SystemTime,
     /// Attribution exists only in memory. Starts restored from the durable
     /// snapshot are unattributed and count against the host total alone.
     relationship: Option<RelationshipId>,
     operation: Option<NtfyOperation>,
+}
+
+impl OperationStart {
+    fn age(&self, now: PacingClock) -> Duration {
+        let mono_age = self
+            .prior_age
+            .saturating_add(now.mono.saturating_duration_since(self.anchor));
+        let wall_age = now.wall.duration_since(self.wall).unwrap_or(Duration::ZERO);
+        mono_age.max(wall_age)
+    }
 }
 
 /// Read-only view of the rolling window, for diagnostics.
@@ -199,6 +308,7 @@ pub(crate) struct OperationBudget {
     starts: VecDeque<OperationStart>,
     maximum: u32,
     relationships: Vec<RelationshipId>,
+    next_reservation: u64,
 }
 
 impl OperationBudget {
@@ -207,6 +317,7 @@ impl OperationBudget {
             starts: VecDeque::new(),
             maximum,
             relationships: Vec::new(),
+            next_reservation: 0,
         }
     }
 
@@ -231,14 +342,12 @@ impl OperationBudget {
         self.maximum as usize / 16
     }
 
-    fn prune(&mut self, now: Instant) {
-        while self
-            .starts
-            .front()
-            .is_some_and(|start| now.duration_since(start.at) >= OPERATION_WINDOW)
-        {
-            self.starts.pop_front();
-        }
+    fn prune(&mut self, now: PacingClock) {
+        self.starts
+            .retain(|start| start.age(now) < OPERATION_WINDOW);
+        self.starts
+            .make_contiguous()
+            .sort_by_key(|start| std::cmp::Reverse(start.age(now)));
     }
 
     /// Whether one more operation fits when only `starts` remain.
@@ -292,61 +401,74 @@ impl OperationBudget {
 
     pub(crate) fn reserve(
         &mut self,
-        now: Instant,
+        now: PacingClock,
         relationship: Option<RelationshipId>,
         operation: NtfyOperation,
-    ) -> Result<Instant, BudgetRefusal> {
+    ) -> Result<Reservation, BudgetRefusal> {
         self.prune(now);
         if self.starts.len() >= self.maximum as usize {
             return Err(BudgetRefusal::Exhausted);
         }
         if !self.admits(self.starts.iter(), relationship, operation) {
-            // The window is ordered by start, so dropping a prefix models time
-            // passing. Find the first prefix whose expiry admits this request.
+            // The window is ordered oldest-first by age, so dropping a prefix
+            // models time passing. Find the first prefix whose expiry admits
+            // this request.
             let retry_after = (1..=self.starts.len())
                 .find(|skip| self.admits(self.starts.iter().skip(*skip), relationship, operation))
                 .map(|skip| {
-                    let last_expired = self.starts[skip - 1].at;
-                    OPERATION_WINDOW.saturating_sub(now.duration_since(last_expired))
+                    let last_expired_age = self.starts[skip - 1].age(now);
+                    OPERATION_WINDOW.saturating_sub(last_expired_age)
                 })
                 .unwrap_or(OPERATION_WINDOW);
             return Err(BudgetRefusal::Share { retry_after });
         }
+        let id = Reservation(self.next_reservation);
+        self.next_reservation = self.next_reservation.wrapping_add(1);
         self.starts.push_back(OperationStart {
-            at: now,
+            id: Some(id),
+            anchor: now.mono,
+            prior_age: Duration::ZERO,
+            wall: now.wall,
             relationship,
             operation: Some(operation),
         });
-        Ok(now)
+        Ok(id)
     }
 
     /// Return one reservation whose HTTP request provably never left this
     /// host. Never call this for a request that may have reached the server.
-    pub(crate) fn refund(&mut self, reserved_at: Instant) {
+    pub(crate) fn refund(&mut self, reservation: Reservation) {
         if let Some(index) = self
             .starts
             .iter()
-            .rposition(|start| start.at == reserved_at)
+            .rposition(|start| start.id == Some(reservation))
         {
             self.starts.remove(index);
         }
     }
 
     /// Earliest delay until the oldest operation leaves this same rolling window.
-    pub(crate) fn recovery_delay(&self, now: Instant) -> Option<Duration> {
-        if self.starts.len() < self.maximum as usize {
+    pub(crate) fn recovery_delay(&self, now: PacingClock) -> Option<Duration> {
+        let mut live = 0usize;
+        let mut oldest_age = Duration::ZERO;
+        for start in &self.starts {
+            let age = start.age(now);
+            if age < OPERATION_WINDOW {
+                live += 1;
+                oldest_age = oldest_age.max(age);
+            }
+        }
+        if live < self.maximum as usize {
             return None;
         }
-        self.starts
-            .front()
-            .map(|oldest| OPERATION_WINDOW.saturating_sub(now.duration_since(oldest.at)))
+        Some(OPERATION_WINDOW.saturating_sub(oldest_age))
     }
 
-    pub(crate) fn usage(&self, now: Instant) -> BudgetUsage {
+    pub(crate) fn usage(&self, now: PacingClock) -> BudgetUsage {
         let live = self
             .starts
             .iter()
-            .filter(|start| now.saturating_duration_since(start.at) < OPERATION_WINDOW);
+            .filter(|start| start.age(now) < OPERATION_WINDOW);
         let mut per_relationship = BTreeMap::new();
         let mut used = 0u32;
         for start in live {
@@ -362,29 +484,34 @@ impl OperationBudget {
         }
     }
 
-    pub(crate) fn restore(&mut self, starts_unix_ms: &[u64], now: Instant, wall_now: SystemTime) {
+    pub(crate) fn restore(&mut self, starts_unix_ms: &[u64], now: PacingClock) {
         for value in starts_unix_ms {
-            let started = UNIX_EPOCH + Duration::from_millis(*value);
-            let age = wall_now.duration_since(started).unwrap_or(Duration::ZERO);
+            let started = (UNIX_EPOCH + Duration::from_millis(*value)).min(now.wall);
+            let age = now.wall.duration_since(started).unwrap_or(Duration::ZERO);
             if age >= OPERATION_WINDOW {
                 continue;
             }
-            let monotonic = now.checked_sub(age).unwrap_or(now);
             self.starts.push_back(OperationStart {
-                at: monotonic,
+                id: None,
+                anchor: now.mono,
+                prior_age: age,
+                wall: started,
                 relationship: None,
                 operation: None,
             });
         }
-        self.starts.make_contiguous().sort_by_key(|start| start.at);
+        self.starts
+            .make_contiguous()
+            .sort_by_key(|start| std::cmp::Reverse(start.age(now)));
     }
 
-    pub(crate) fn starts_unix_ms(&self, now: Instant, wall_now: SystemTime) -> Vec<u64> {
+    pub(crate) fn starts_unix_ms(&self, now: PacingClock) -> Vec<u64> {
         self.starts
             .iter()
+            .filter(|started| started.age(now) < OPERATION_WINDOW)
             .map(|started| {
-                let age = now.saturating_duration_since(started.at);
-                unix_ms(wall_now.checked_sub(age).unwrap_or(UNIX_EPOCH))
+                let age = started.age(now);
+                unix_ms(now.wall.checked_sub(age).unwrap_or(UNIX_EPOCH))
             })
             .collect()
     }
@@ -396,20 +523,28 @@ mod tests {
 
     use super::*;
 
+    fn test_clock() -> PacingClock {
+        PacingClock::at(
+            Instant::now(),
+            UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        )
+    }
+
     #[test]
     fn host_gate_paces_every_operation_and_obeys_retry_after() {
-        let start = Instant::now();
+        let start = test_clock();
         let mut gate = HostGate::default();
-        assert_eq!(gate.ready_at(start).unwrap(), start);
-        gate.note_start(start);
+        assert_eq!(gate.ready_at(start).unwrap(), start.mono);
+        gate.note_start(start).unwrap();
         assert_eq!(
-            gate.ready_at(start + Duration::from_secs(1)).unwrap(),
-            start + MIN_HOST_INTERVAL
+            gate.ready_at(start.advance(Duration::from_secs(1)))
+                .unwrap(),
+            start.mono + MIN_HOST_INTERVAL
         );
         gate.defer(start, Duration::from_secs(120)).unwrap();
         assert_eq!(
-            gate.ready_at(start + MIN_HOST_INTERVAL).unwrap(),
-            start + Duration::from_secs(120)
+            gate.ready_at(start.advance(MIN_HOST_INTERVAL)).unwrap(),
+            start.mono + Duration::from_secs(120)
         );
         assert_eq!(reconnect_delay(1), Duration::from_secs(30));
         assert_eq!(reconnect_delay(2), Duration::from_secs(60));
@@ -418,30 +553,34 @@ mod tests {
 
     #[test]
     fn rolling_daily_budget_is_bounded_and_expires() {
-        let start = Instant::now();
+        let start = test_clock();
         let mut budget = OperationBudget::new(2);
         budget.reserve(start, None, NtfyOperation::Publish).unwrap();
         budget
             .reserve(
-                start + Duration::from_secs(30),
+                start.advance(Duration::from_secs(30)),
                 None,
                 NtfyOperation::Publish,
             )
             .unwrap();
         assert_eq!(
             budget.reserve(
-                start + Duration::from_secs(60),
+                start.advance(Duration::from_secs(60)),
                 None,
                 NtfyOperation::Publish
             ),
             Err(BudgetRefusal::Exhausted)
         );
         assert_eq!(
-            budget.recovery_delay(start + Duration::from_secs(60)),
+            budget.recovery_delay(start.advance(Duration::from_secs(60))),
             Some(OPERATION_WINDOW - Duration::from_secs(60))
         );
         budget
-            .reserve(start + OPERATION_WINDOW, None, NtfyOperation::Publish)
+            .reserve(
+                start.advance(OPERATION_WINDOW),
+                None,
+                NtfyOperation::Publish,
+            )
             .unwrap();
     }
 
@@ -451,13 +590,13 @@ mod tests {
 
     #[test]
     fn one_publishing_relationship_cannot_spend_another_relationships_reserve() {
-        let start = Instant::now();
+        let start = test_clock();
         let (noisy, quiet) = (rel(1), rel(2));
         let mut budget = OperationBudget::new(128).with_relationships([noisy, quiet]);
         let mut spent = 0;
         while budget
             .reserve(
-                start + Duration::from_secs(spent),
+                start.advance(Duration::from_secs(spent)),
                 Some(noisy),
                 NtfyOperation::Publish,
             )
@@ -467,7 +606,7 @@ mod tests {
         }
         // 128 minus the 16 subscription reserve minus the quiet peer's 8.
         assert_eq!(spent, 104);
-        let at = start + Duration::from_secs(spent);
+        let at = start.advance(Duration::from_secs(spent));
         let Err(BudgetRefusal::Share { retry_after }) =
             budget.reserve(at, Some(noisy), NtfyOperation::Publish)
         else {
@@ -496,14 +635,13 @@ mod tests {
 
     #[test]
     fn restored_history_never_makes_relationships_wait_on_each_others_reserve() {
-        let start = Instant::now();
-        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let start = test_clock();
         let (a, b) = (rel(1), rel(2));
         let mut budget = OperationBudget::new(128).with_relationships([a, b]);
         let history = (0..127u64)
             .map(|i| 1_800_000_000_000 - 3_600_000 + i)
             .collect::<Vec<_>>();
-        budget.restore(&history, start, wall);
+        budget.restore(&history, start);
         // One free operation: either relationship may take it from its own
         // reserve, instead of both waiting for nine more to expire.
         budget
@@ -513,19 +651,18 @@ mod tests {
             budget.reserve(start, Some(a), NtfyOperation::Subscribe),
             Err(BudgetRefusal::Exhausted)
         );
-        assert_eq!(budget.starts_unix_ms(start, wall).len(), 128);
+        assert_eq!(budget.starts_unix_ms(start).len(), 128);
     }
 
     #[test]
     fn beyond_its_own_reserve_a_relationship_leaves_the_others_reserve_alone() {
-        let start = Instant::now();
-        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let start = test_clock();
         let (a, b) = (rel(1), rel(2));
         let mut budget = OperationBudget::new(128).with_relationships([a, b]);
         let history = (0..100u64)
             .map(|i| 1_800_000_000_000 - 3_600_000 + i)
             .collect::<Vec<_>>();
-        budget.restore(&history, start, wall);
+        budget.restore(&history, start);
         let mut spent = 0;
         while budget
             .reserve(start, Some(a), NtfyOperation::Publish)
@@ -545,17 +682,101 @@ mod tests {
 
     #[test]
     fn a_refund_returns_exactly_the_one_reservation() {
-        let start = Instant::now();
+        let start = test_clock();
         let mut budget = OperationBudget::new(1);
-        let at = budget.reserve(start, None, NtfyOperation::Publish).unwrap();
+        let reservation = budget.reserve(start, None, NtfyOperation::Publish).unwrap();
         assert_eq!(
             budget.reserve(start, None, NtfyOperation::Publish),
             Err(BudgetRefusal::Exhausted)
         );
-        budget.refund(at);
+        budget.refund(reservation);
         budget.reserve(start, None, NtfyOperation::Publish).unwrap();
     }
 
+    #[test]
+    fn system_sleep_advances_budget_and_gate_without_shifting_persisted_timestamps() {
+        let start = test_clock();
+        // Nineteen-hour-old history restored onto a freshly booted host whose
+        // monotonic Instant has not accumulated 19 hours yet.
+        let history_ms = 1_800_000_000_000 - 19 * 3_600_000;
+        let history = (0..119u64)
+            .map(|i| history_ms + i * 1_000)
+            .collect::<Vec<_>>();
+        let mut budget = OperationBudget::new(128);
+        budget.restore(&history, start);
+        for i in 0..9u64 {
+            let at = start.advance(Duration::from_secs(30 * (i + 1)));
+            budget.reserve(at, None, NtfyOperation::Subscribe).unwrap();
+        }
+        let before_sleep = start.advance(Duration::from_secs(300));
+        let mut gate = HostGate::default();
+        gate.defer(before_sleep, Duration::from_secs(3_600))
+            .unwrap();
+        let expected_not_before = gate.not_before_unix_ms(before_sleep).unwrap();
+
+        // Two hours of clamshell sleep: wall clock advances 2 hours while the
+        // monotonic clock moves only 1 second.
+        let mid_sleep = PacingClock::at(
+            before_sleep.mono + Duration::from_secs(1),
+            before_sleep.wall + Duration::from_secs(2 * 3_600),
+        );
+        assert_eq!(gate.remaining(mid_sleep).unwrap(), Duration::ZERO);
+        assert_eq!(gate.not_before_unix_ms(mid_sleep).unwrap(), None);
+        let persisted = budget.starts_unix_ms(mid_sleep);
+        assert_eq!(
+            &persisted[..119],
+            &history[..],
+            "sleeping must never rewrite historical start timestamps into the future"
+        );
+
+        // Halfway through a longer defer, the persisted boundary stays pinned.
+        gate.defer(before_sleep, Duration::from_secs(4 * 3_600))
+            .unwrap();
+        assert_eq!(
+            gate.not_before_unix_ms(mid_sleep).unwrap(),
+            Some(expected_not_before.unwrap() + 3 * 3_600_000)
+        );
+
+        // Six hours of sleep puts the 19-hour-old history past 24 hours even
+        // though Instant moved by only 2 seconds.
+        let after_sleep = PacingClock::at(
+            before_sleep.mono + Duration::from_secs(2),
+            before_sleep.wall + Duration::from_secs(6 * 3_600),
+        );
+        assert_eq!(budget.usage(after_sleep).used, 9);
+        assert_eq!(budget.starts_unix_ms(after_sleep).len(), 9);
+        budget
+            .reserve(after_sleep, None, NtfyOperation::Publish)
+            .unwrap();
+    }
+
+    #[test]
+    fn backward_wall_clock_jump_never_rewinds_budget_or_extends_gate() {
+        let start = test_clock();
+        let mut gate = HostGate::default();
+        let mut budget = OperationBudget::new(1);
+        budget.reserve(start, None, NtfyOperation::Publish).unwrap();
+        gate.defer(start, Duration::from_secs(120)).unwrap();
+
+        // NTP steps the system clock back by an hour after 90 awake seconds.
+        let stepped_back = PacingClock::at(
+            start.mono + Duration::from_secs(90),
+            start.wall - Duration::from_secs(3_600),
+        );
+        assert_eq!(
+            gate.remaining(stepped_back).unwrap(),
+            Duration::from_secs(30),
+            "monotonic progress still bounds the gate when wall time jumps back"
+        );
+        let expired_mono = PacingClock::at(
+            start.mono + OPERATION_WINDOW,
+            start.wall - Duration::from_secs(3_600),
+        );
+        assert_eq!(budget.usage(expired_mono).used, 0);
+        budget
+            .reserve(expired_mono, None, NtfyOperation::Publish)
+            .unwrap();
+    }
     #[test]
     fn retry_after_accepts_delta_and_http_date() {
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);

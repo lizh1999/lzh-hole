@@ -13,11 +13,197 @@
 use super::*;
 
 impl Daemon {
+    fn read_interface_prefixes(&self) -> std::io::Result<Vec<InterfacePrefixes>> {
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_topology {
+            return Ok(mock.lock().expect("mock topology lock").snapshots.clone());
+        }
+        enumerate_interface_prefixes()
+    }
+
+    fn read_routed_interfaces(&self, destinations: &[Ipv4Addr]) -> std::collections::BTreeSet<u32> {
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_topology {
+            return mock.lock().expect("mock topology lock").routed.clone();
+        }
+        interfaces_with_ipv4_route(destinations).unwrap_or_default()
+    }
+
+    fn read_interface_fingerprint(
+        &self,
+        interfaces: &[InterfaceInfo],
+    ) -> BTreeMap<String, (Option<Ipv4Addr>, Vec<Ipv4Addr>)> {
+        let mut out = BTreeMap::new();
+        for interface in interfaces {
+            if !interface.is_physical_candidate() || interface.is_loopback {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(mock) = &self.mock_topology {
+                let guard = mock.lock().expect("mock topology lock");
+                let gw = guard.gateways.get(&interface.name).copied();
+                let dns = guard
+                    .dhcp_dns
+                    .get(&interface.name)
+                    .cloned()
+                    .unwrap_or_default();
+                out.insert(interface.name.clone(), (gw, dns));
+                continue;
+            }
+            let gw = lzh_hole_net::interface::default_gateway_ipv4(&interface.name).ok();
+            let dns = lzh_hole_net::dhcp::dhcp_dns_servers(&interface.name).unwrap_or_default();
+            out.insert(interface.name.clone(), (gw, dns));
+        }
+        out
+    }
+
+    fn read_scoped_direct_route(
+        &self,
+        snapshot: &InterfacePrefixes,
+        local: Ipv4Addr,
+        remote: Ipv4Addr,
+    ) -> bool {
+        #[cfg(test)]
+        if self.mock_topology.is_some() {
+            return snapshot
+                .ipv4_prefixes
+                .iter()
+                .any(|prefix| prefix.address == local && prefix.contains_private_neighbor(remote));
+        }
+        has_scoped_direct_route_from(snapshot, local, remote).unwrap_or(false)
+    }
+
+    fn read_route_sources(
+        &self,
+        destination: Ipv4Addr,
+    ) -> std::collections::BTreeSet<(u32, Ipv4Addr)> {
+        #[cfg(test)]
+        if let Some(mock) = &self.mock_topology {
+            let guard = mock.lock().expect("mock topology lock");
+            if let Some(sources) = guard.route_sources.get(&destination) {
+                return sources.clone();
+            }
+            let mut fallback = std::collections::BTreeSet::new();
+            for snapshot in &self.topology {
+                if guard.routed.contains(&snapshot.interface.index) {
+                    for ip in &snapshot.interface.ipv4 {
+                        fallback.insert((snapshot.interface.index, *ip));
+                    }
+                }
+            }
+            return fallback;
+        }
+        ipv4_route_sources(&self.topology, destination).unwrap_or_default()
+    }
+
+    fn open_physical_transport(
+        &mut self,
+        name: &str,
+        interface_index: u32,
+        address: Ipv4Addr,
+    ) -> std::io::Result<TransportId> {
+        #[cfg(test)]
+        if self.mock_topology.is_some() {
+            return self.transports.open_logical(
+                &mut self.transport_ids,
+                name,
+                interface_index,
+                address,
+                self.resolved.config.udp_port,
+            );
+        }
+        let _ = interface_index;
+        self.transports.open(
+            &mut self.transport_ids,
+            name,
+            address,
+            self.resolved.config.udp_port,
+        )
+    }
+
+    pub(super) fn on_system_wake(&mut self, sleep_gap: Duration) {
+        log::info!(
+            "lifecycle: detected system sleep/wake (+{}s); rechecking topology and discovery",
+            sleep_gap.as_secs()
+        );
+        self.next_interface_check = self.clock.mono_now() + INTERFACE_CHECK_INTERVAL;
+        self.refresh_network();
+        if sleep_gap < LONG_SLEEP_THRESHOLD {
+            if let Some(handle) = &self.ntfy_handle {
+                handle.notify_network_changed(false);
+            }
+            return;
+        }
+        let monotonic = self.monotonic_ms();
+        let wall_ms = self.wall_unix_ms();
+        self.public.invalidate_for_transition(monotonic);
+        for state in self.punch_states.values_mut() {
+            state.backoff_ms = punch::PUNCH_RETRY_MIN_MS;
+            state.next_attempt_ms = wall_ms;
+            state.failure = None;
+        }
+        let mut any_unhealthy = self.peers.is_empty();
+        for id in self.peer_order.clone() {
+            let Some(peer) = self.peers.get_mut(&id) else {
+                continue;
+            };
+            let healthy = peer
+                .engine_snapshot(self.engines.as_ref(), wall_ms)
+                .is_some_and(|snapshot| snapshot.currently_healthy);
+            if !healthy {
+                any_unhealthy = true;
+                if let Some(stale) = peer.public.reset_for_network_change(monotonic) {
+                    peer.exchange.cancel_request(stale);
+                    if let Some(handle) = &self.ntfy_handle {
+                        handle.cancel_request(id, stale);
+                    }
+                }
+            }
+        }
+        if let Some(handle) = &self.ntfy_handle {
+            handle.notify_network_changed(any_unhealthy);
+        }
+        self.refresh_public_requests();
+        self.reproject_candidates();
+    }
+
+    fn on_network_transition(&mut self, affected_transports: Option<&[TransportId]>) {
+        let monotonic = self.monotonic_ms();
+        let wall_ms = self.wall_unix_ms();
+        match affected_transports {
+            Some(ids) => {
+                for id in ids {
+                    self.public.invalidate_transport(id.0, monotonic);
+                }
+            }
+            None => self.public.invalidate_for_transition(monotonic),
+        }
+        for state in self.punch_states.values_mut() {
+            state.backoff_ms = punch::PUNCH_RETRY_MIN_MS;
+            state.next_attempt_ms = wall_ms;
+            state.failure = None;
+        }
+        for id in self.peer_order.clone() {
+            let Some(peer) = self.peers.get_mut(&id) else {
+                continue;
+            };
+            if let Some(stale) = peer.public.reset_for_network_change(monotonic) {
+                peer.exchange.cancel_request(stale);
+                if let Some(handle) = &self.ntfy_handle {
+                    handle.cancel_request(id, stale);
+                }
+            }
+        }
+        if let Some(handle) = &self.ntfy_handle {
+            handle.notify_network_changed(true);
+        }
+    }
+
     pub(super) fn refresh_network(&mut self) {
         if !self.network_enabled {
             return;
         }
-        let snapshots = match enumerate_interface_prefixes() {
+        let snapshots = match self.read_interface_prefixes() {
             Ok(snapshots) => {
                 if self.journal.clear("interfaces") {
                     log::info!("interfaces: snapshot available again");
@@ -50,7 +236,8 @@ impl Daemon {
             .iter()
             .map(|server| *server.ip())
             .collect::<Vec<_>>();
-        let routed = interfaces_with_ipv4_route(&destinations).unwrap_or_default();
+        let routed = self.read_routed_interfaces(&destinations);
+        let new_fingerprint = self.read_interface_fingerprint(&interfaces);
         let desired = ordered_physical_interfaces_from(
             &interfaces,
             &routed,
@@ -82,16 +269,16 @@ impl Daemon {
         // An interface disappearing invalidates every punch socket bound to it,
         // so the attempt is abandoned rather than left holding dead descriptors.
         if retired_any {
-            self.stop_punch(now_unix_ms());
+            self.stop_punch(self.wall_unix_ms());
         }
         for (name, address) in desired {
             let key = format!("socket:{name}/{address}");
-            match self.transports.open(
-                &mut self.transport_ids,
-                &name,
-                address,
-                self.resolved.config.udp_port,
-            ) {
+            let index = interfaces
+                .iter()
+                .find(|interface| interface.name == name)
+                .map(|interface| interface.index)
+                .unwrap_or(0);
+            match self.open_physical_transport(&name, index, address) {
                 // STUN registration is not decided here: it follows the
                 // public route of the whole socket set below, so a retained
                 // socket that gains or loses a route still converges.
@@ -121,7 +308,34 @@ impl Daemon {
                 }
             }
         }
+        let changed_transports: Vec<TransportId> = self
+            .transports
+            .iter()
+            .filter(|socket| {
+                let fp_changed = !self.network_fingerprint.is_empty()
+                    && self.network_fingerprint.get(&socket.interface)
+                        != new_fingerprint.get(&socket.interface);
+                let route_changed = !self.topology.is_empty()
+                    && (self.routed_interfaces.contains(&socket.interface_index)
+                        != routed.contains(&socket.interface_index));
+                fp_changed || route_changed
+            })
+            .map(|socket| socket.id)
+            .collect();
         self.sync_stun_registrations(&routed);
+        self.routed_interfaces = routed;
+        self.network_fingerprint = new_fingerprint;
+        if retired_any
+            || (!old.is_empty() && old != self.transports.iter().map(|s| s.id).collect::<Vec<_>>())
+        {
+            self.on_network_transition(None);
+        } else if !changed_transports.is_empty() {
+            log::info!(
+                "lifecycle: gateway/route fingerprint changed on {} transport(s); invalidating stale mappings and ntfy pool",
+                changed_transports.len()
+            );
+            self.on_network_transition(Some(&changed_transports));
+        }
         let current = self
             .transports
             .iter()
@@ -293,7 +507,7 @@ impl Daemon {
                 self.mdns = None;
             }
             self.refresh_public_requests();
-            self.next_interface_check = Instant::now() + RECOVERY_RETRY;
+            self.next_interface_check = self.clock.mono_now() + RECOVERY_RETRY;
         }
     }
 
@@ -351,19 +565,15 @@ impl Daemon {
                             .iter()
                             .find(|snapshot| snapshot.interface.index == transport.scope.interface)
                             .is_some_and(|snapshot| {
-                                has_scoped_direct_route_from(
+                                self.read_scoped_direct_route(
                                     snapshot,
                                     transport.local.ip,
                                     hint.remote.ip,
                                 )
-                                .unwrap_or(false)
                             }),
                         CandidateScope::Public => public_routes
                             .entry(hint.remote.ip)
-                            .or_insert_with(|| {
-                                ipv4_route_sources(&self.topology, hint.remote.ip)
-                                    .unwrap_or_default()
-                            })
+                            .or_insert_with(|| self.read_route_sources(hint.remote.ip))
                             .contains(&(transport.scope.interface, transport.local.ip)),
                     }
                 });

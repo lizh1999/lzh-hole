@@ -106,6 +106,77 @@ impl TransportSet {
         Ok(id)
     }
 
+    /// Test-only helper: register a logical physical interface/address backed
+    /// by an unprivileged `lo0` socket so `Daemon` topology and NAT simulations
+    /// run without OS-level interface changes.
+    #[cfg(test)]
+    pub(super) fn open_logical(
+        &mut self,
+        ids: &mut TransportIds,
+        interface: &str,
+        interface_index: u32,
+        address: Ipv4Addr,
+        port: u16,
+    ) -> io::Result<TransportId> {
+        if let Some(existing) = self.sockets.values().find(|socket| {
+            socket.interface == interface
+                && socket.local.ip() == &address
+                && (port == 0 || socket.local.port() == port)
+        }) {
+            return Ok(existing.id);
+        }
+        if self.sockets.len() >= MAX_TRANSPORTS {
+            return Err(io::Error::other("physical transport capacity reached"));
+        }
+        let id = ids.reserve()?;
+        let socket = AsyncPhysicalSocket::open("lo0", Ipv4Addr::LOCALHOST, 0)?;
+        let logical_port = if port != 0 {
+            port
+        } else {
+            socket.get_ref().local_addr().port()
+        };
+        self.sockets.insert(
+            id,
+            BoundTransport {
+                id,
+                interface: interface.to_owned(),
+                interface_index,
+                local: SocketAddrV4::new(address, logical_port),
+                socket,
+            },
+        );
+        Ok(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn adopt_logical(
+        &mut self,
+        id: TransportId,
+        interface: String,
+        interface_index: u32,
+        address: Ipv4Addr,
+        socket: AsyncPhysicalSocket,
+    ) -> io::Result<()> {
+        if self.sockets.contains_key(&id) {
+            return Err(io::Error::other("transport identifier already present"));
+        }
+        if self.sockets.len() >= MAX_TRANSPORTS {
+            return Err(io::Error::other("physical transport capacity reached"));
+        }
+        let port = socket.get_ref().local_addr().port();
+        self.sockets.insert(
+            id,
+            BoundTransport {
+                id,
+                interface,
+                interface_index,
+                local: SocketAddrV4::new(address, port),
+                socket,
+            },
+        );
+        Ok(())
+    }
+
     /// Take ownership of a socket that already exists, keeping its identifier.
     ///
     /// This is how a winning punch socket joins the data plane. Minting a fresh

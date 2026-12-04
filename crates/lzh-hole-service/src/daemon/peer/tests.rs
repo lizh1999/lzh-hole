@@ -38,6 +38,8 @@ fn facts(daemon: &super::super::Daemon, flags: u8, deadline: Option<u64>) -> Nod
         stun_servers: Vec::new(),
         forbidden_addresses: Vec::new(),
         monotonic_ms: 0,
+        wall_unix_ms: now_unix_ms(),
+        wall_unix_us: super::super::now_unix_us(),
         flags,
         punch_offer_deadline: deadline,
     }

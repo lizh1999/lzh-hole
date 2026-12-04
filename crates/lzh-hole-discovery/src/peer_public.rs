@@ -119,6 +119,7 @@ pub struct PeerPublic {
     record_deadline_ms: u64,
     next_id: u64,
     pending_request: Option<PendingPublicRequest>,
+    request_published: bool,
     next_request_ms: u64,
     request_failures: u32,
     /// Every public endpoint this relationship has advertised and not yet
@@ -154,6 +155,7 @@ impl PeerPublic {
             record_deadline_ms: 0,
             next_id: 1,
             pending_request: None,
+            request_published: false,
             next_request_ms: 0,
             request_failures: 0,
             advertised_endpoints: Vec::new(),
@@ -291,8 +293,10 @@ impl PeerPublic {
     ///
     /// A window opening or a first classification makes a request due at
     /// once, as before. Anything else waits [`REFRESH_MIN_INTERVAL_MS`] after
-    /// the previous request, never shortens a failure backoff and never
-    /// cancels a request in flight.
+    /// the previous request and never shortens a failure backoff; within that
+    /// interval an in-flight request keeps its correlation, while once
+    /// [`REFRESH_MIN_INTERVAL_MS`] has elapsed an unanswered request yields so
+    /// a stale correlation cannot block a fresh endpoint for an hour.
     pub fn request_refresh_needed(
         &mut self,
         now_ms: u64,
@@ -356,23 +360,45 @@ impl PeerPublic {
         }
         self.advertised_offer = offer;
 
-        let reason = reason?;
+        let paced_at = self.paced_refresh_at(now_ms);
+        let Some(reason) = reason else {
+            if self.refresh_wanted
+                && self.request_failures == 0
+                && self.pending_request.is_some()
+                && now_ms >= paced_at
+            {
+                self.refresh_wanted = false;
+                self.next_request_ms = self.next_request_ms.min(now_ms);
+                return self.take_pending();
+            }
+            return None;
+        };
         self.refresh_reason = Some(reason);
         if urgent {
             self.refresh_wanted = false;
             self.next_request_ms = self.next_request_ms.min(now_ms);
-            return self.pending_request.take().map(|pending| pending.id);
+            return self.take_pending();
         }
         if self.request_failures > 0 {
             // The failure backoff stands; the retry builds a fresh record.
             return None;
         }
         if self.pending_request.is_some() {
+            if now_ms >= paced_at {
+                self.refresh_wanted = false;
+                self.next_request_ms = self.next_request_ms.min(now_ms);
+                return self.take_pending();
+            }
             self.refresh_wanted = true;
             return None;
         }
-        self.next_request_ms = self.next_request_ms.min(self.paced_refresh_at(now_ms));
+        self.next_request_ms = self.next_request_ms.min(paced_at);
         None
+    }
+
+    fn take_pending(&mut self) -> Option<RequestId> {
+        self.request_published = false;
+        self.pending_request.take().map(|pending| pending.id)
     }
 
     fn paced_refresh_at(&self, now_ms: u64) -> u64 {
@@ -395,10 +421,33 @@ impl PeerPublic {
             .then(|| self.next_request_ms.saturating_sub(now_ms))
     }
 
-    /// This relationship is healthy now: the next exchange after it goes down
-    /// again starts from the shortest refresh interval.
-    pub fn note_healthy(&mut self) {
+    /// Mark the pending request as actually POSTed to ntfy, so a subsequent
+    /// [`PeerPublic::note_healthy`] knows retiring its correlation will not
+    /// cancel an un-sent command in the local ntfy queue.
+    pub fn note_request_published(&mut self, id: RequestId) {
+        if self.pending_request.is_some_and(|pending| pending.id == id) {
+            self.request_published = true;
+        }
+    }
+
+    /// This relationship is healthy now: reset unhealthy-exchange escalation
+    /// and retire an already-POSTed pending request whose live reply never
+    /// arrived (for example because a stream reconnect delivered the reply as
+    /// `Cached`). Returns the retired correlation for `ExchangeTracker`.
+    pub fn note_healthy(&mut self, now_ms: u64) -> Option<RequestId> {
         self.unhealthy_exchanges = 0;
+        self.request_failures = 0;
+        if self.request_published
+            && let Some(id) = self.take_pending()
+        {
+            if std::mem::take(&mut self.refresh_wanted) {
+                self.next_request_ms = self.paced_refresh_at(now_ms);
+            } else {
+                self.next_request_ms = now_ms.saturating_add(REQUEST_REFRESH_MS);
+            }
+            return Some(id);
+        }
+        None
     }
 
     /// Whether a reply may be queued now. A punch window bypasses the pacing,
@@ -432,6 +481,7 @@ impl PeerPublic {
             id,
             expires_at_ms: now_ms.saturating_add(expires_at_unix_ms - now_unix_ms),
         });
+        self.request_published = false;
         // The record behind this request carries everything current.
         self.last_request_started_ms = Some(now_ms);
         self.refresh_wanted = false;
@@ -454,8 +504,37 @@ impl PeerPublic {
         }
     }
 
+    /// Clear stale advertised endpoints and failure/unhealthy backoffs after a
+    /// real network switch or long wake so switching A -> B -> A or recovering
+    /// from an old-network outage can publish fresh candidates immediately
+    /// (still governed by the node-level ntfy HostGate and OperationBudget).
+    /// Returns any in-flight request ID from before the transition to cancel.
+    pub fn reset_for_network_change(&mut self, now_ms: u64) -> Option<RequestId> {
+        self.advertised_endpoints.clear();
+        self.advertised_mapping = None;
+        self.mapping_candidate = None;
+        self.refresh_wanted = false;
+        self.refresh_reason = None;
+        self.request_failures = 0;
+        self.unhealthy_exchanges = 0;
+        self.last_request_started_ms = None;
+        self.next_request_ms = self.next_request_ms.min(now_ms);
+        self.take_pending()
+    }
+
+    /// When a verified peer record brings updated candidates while this
+    /// relationship is still down, pull a long 45m..4h refresh timer down to the
+    /// standard 10m refresh floor so both sides converge without stalling.
+    pub fn accelerate_on_peer_update(&mut self, now_ms: u64) {
+        if self.pending_request.is_none() && self.request_failures == 0 {
+            let floor = self.paced_refresh_at(now_ms);
+            self.next_request_ms = self.next_request_ms.min(floor);
+        }
+    }
+
     fn fail_request(&mut self, now_ms: u64) {
         self.pending_request = None;
+        self.request_published = false;
         self.refresh_wanted = false;
         self.request_failures = self.request_failures.saturating_add(1).min(16);
         let delay = REQUEST_RETRY_MS
@@ -467,6 +546,7 @@ impl PeerPublic {
     pub fn request_matched(&mut self, id: RequestId, now_ms: u64) {
         if self.pending_request.is_some_and(|p| p.id == id) {
             self.pending_request = None;
+            self.request_published = false;
             self.request_failures = 0;
             if std::mem::take(&mut self.refresh_wanted) {
                 self.next_request_ms = self.paced_refresh_at(now_ms);

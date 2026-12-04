@@ -622,7 +622,7 @@ fn exchanges_that_leave_the_path_down_back_off_to_four_hours_until_healthy() {
         assert_eq!(peer.request_delay_ms(now), Some(expected_minutes * 60_000));
         now += expected_minutes * 60_000;
     }
-    peer.note_healthy();
+    assert_eq!(peer.note_healthy(now), None);
     assert!(peer.request_started(id, NOW + 600_000, NOW, now));
     peer.request_matched(id, now);
     assert_eq!(peer.request_delay_ms(now), Some(45 * 60_000));
@@ -638,4 +638,113 @@ fn replies_are_paced_per_relationship_except_inside_a_punch_window() {
     assert!(peer.reply_allowed(REPLY_MIN_INTERVAL_MS, false));
     let other = PeerPublic::new();
     assert!(other.reply_allowed(1, false), "pacing is per relationship");
+}
+
+#[test]
+fn healthy_path_retires_published_request_so_later_rebinding_is_due_immediately() {
+    let mut peer = PeerPublic::new();
+    let wifi = vec![(1u64, endpoint(51_000))];
+    let ethernet = vec![(2u64, endpoint(61_483))];
+    peer.request_refresh_needed(0, &wifi, 0);
+    peer.take_refresh_reason();
+    let id = RequestId::from_bytes([8; 16]);
+    // 60 minute record lifetime, and the peer's reply arrived as Cached across
+    // a stream reconnect before bilateral PONG health succeeded at t = 90s.
+    assert!(peer.request_started(id, NOW + 3_600_000, NOW, 0));
+    assert_eq!(
+        peer.note_healthy(1_000),
+        None,
+        "an un-POSTed queued request is left alone so it does not trigger PublishFailed"
+    );
+    peer.note_request_published(id);
+    assert_eq!(peer.note_healthy(90_000), Some(id));
+    assert!(peer.pending_request().is_none());
+
+    // Thirty-three minutes later, plugging Ethernet back in produces a new
+    // port and makes a fresh request due at once instead of waiting out 60m.
+    let switch_ms = 33 * 60_000;
+    assert_eq!(peer.request_refresh_needed(switch_ms, &ethernet, 0), None);
+    assert_eq!(peer.request_delay_ms(switch_ms), Some(0));
+    assert!(peer.request_due(switch_ms));
+}
+
+#[test]
+fn unanswered_request_yields_to_refresh_once_min_interval_elapses() {
+    let mut peer = PeerPublic::new();
+    let first = vec![(1u64, endpoint(51_000))];
+    let second = vec![(2u64, endpoint(61_483))];
+    let third = vec![(3u64, endpoint(61_999))];
+    peer.request_refresh_needed(0, &first, 0);
+    let id1 = RequestId::from_bytes([9; 16]);
+    assert!(peer.request_started(id1, NOW + 3_600_000, NOW, 0));
+    peer.note_request_published(id1);
+
+    // Rebinding inside the 10 minute floor keeps id1 in flight until the floor,
+    // then retires id1 on the housekeeping tick without waiting 60 minutes.
+    assert_eq!(peer.request_refresh_needed(120_000, &second, 0), None);
+    assert_eq!(peer.pending_request().unwrap().id, id1);
+    assert_eq!(
+        peer.request_refresh_needed(REFRESH_MIN_INTERVAL_MS - 1, &second, 0),
+        None
+    );
+    assert_eq!(
+        peer.request_refresh_needed(REFRESH_MIN_INTERVAL_MS, &second, 0),
+        Some(id1)
+    );
+    assert!(peer.request_due(REFRESH_MIN_INTERVAL_MS));
+
+    // Rebinding after the 10 minute floor supersedes an unanswered request at once.
+    let id2 = RequestId::from_bytes([10; 16]);
+    assert!(peer.request_started(id2, NOW + 3_600_000, NOW, REFRESH_MIN_INTERVAL_MS));
+    let later = REFRESH_MIN_INTERVAL_MS + 26 * 60_000;
+    assert_eq!(peer.request_refresh_needed(later, &third, 0), Some(id2));
+    assert!(peer.request_due(later));
+}
+
+#[test]
+fn network_switch_reset_clears_a_b_a_blind_spot_and_failure_backoff() {
+    let mut peer = PeerPublic::new();
+    let net_a = vec![(1u64, endpoint(51_000))];
+    let net_a_b = vec![(1u64, endpoint(51_000)), (2u64, endpoint(52_000))];
+    peer.request_refresh_needed(0, &net_a, 0);
+    let id1 = RequestId::from_bytes([11; 16]);
+    assert!(peer.request_started(id1, NOW + 600_000, NOW, 0));
+    peer.request_matched(id1, 100);
+
+    // Switch A -> B while A still overlapped briefly, then fail on B.
+    peer.request_refresh_needed(200, &net_a_b, 0);
+    peer.request_queue_failed(300);
+    peer.request_queue_failed(300);
+    assert!(!peer.request_due(300));
+
+    // Real switch back to A: reset_for_network_change clears old advertised set
+    // and failure/unhealthy backoff so net_a is treated as fresh and due immediately.
+    assert_eq!(peer.reset_for_network_change(1_000), None);
+    assert!(peer.request_due(1_000));
+    assert_eq!(peer.request_refresh_needed(1_001, &net_a, 0), None);
+    assert!(matches!(
+        peer.take_refresh_reason(),
+        Some(RefreshReason::NewEndpoints(_))
+    ));
+    assert!(peer.request_due(1_001));
+}
+
+#[test]
+fn cached_peer_update_accelerates_long_unhealthy_refresh_wait() {
+    let mut peer = PeerPublic::new();
+    let id = RequestId::from_bytes([12; 16]);
+    // Simulate 3 failed-to-connect exchanges pushing wait to 3 hours.
+    let mut t = 0;
+    for i in 0..3 {
+        assert!(peer.request_started(id, NOW + 600_000, NOW, t));
+        peer.request_matched(id, t + 10);
+        if i < 2 {
+            t += 45 * 60_000 * 4;
+        }
+    }
+    let check_at = t + 10;
+    let delay = peer.request_delay_ms(check_at).unwrap();
+    assert!(delay >= 180 * 60_000, "got {delay}");
+    peer.accelerate_on_peer_update(check_at);
+    assert!(peer.request_delay_ms(check_at).unwrap() <= REFRESH_MIN_INTERVAL_MS);
 }

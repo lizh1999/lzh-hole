@@ -13,6 +13,7 @@
 
 use std::net::Ipv4Addr;
 
+use super::DaemonNtfyHandle;
 use ed25519_dalek::SigningKey;
 use lzh_hole_control::{ByteCounters, ComponentState, ComponentStatus, DropCounters};
 use lzh_hole_discovery::candidate::CandidateSource;
@@ -21,8 +22,8 @@ use lzh_hole_discovery::record::{
     ContactRecord, FLAG_PUNCH_OFFER, MAX_LIFETIME_MS, RecordCandidate, reserve_sequence,
 };
 use lzh_hole_discovery::{
-    Delivery, DiscoveryUpdate, ExchangeAction, ExchangeTracker, MessageKind, NtfyHandle,
-    PeerPublic, PublicAcceptError, PublicDiscovery, RequestId, SignedPayload, VerifiedPayload,
+    Delivery, DiscoveryUpdate, ExchangeAction, ExchangeTracker, MessageKind, PeerPublic,
+    PublicAcceptError, PublicDiscovery, RequestId, SignedPayload, VerifiedPayload,
 };
 use lzh_hole_protocol::mesh::PeerSet;
 use lzh_hole_store::{PeerRecordCache, Relationship, StateDir};
@@ -31,7 +32,7 @@ use lzh_hole_types::{BootId, DiscoveryPublicKey, Endpoint, RelationshipId};
 use super::discovery::NtfyBlock;
 use super::status::component;
 use super::transport::TransportSet;
-use super::{DaemonError, now_unix_ms, now_unix_us, publication_endpoints};
+use super::{DaemonError, now_unix_ms, publication_endpoints};
 
 /// One relationship's view of the node's single ntfy actor.
 ///
@@ -70,9 +71,13 @@ impl PeerNtfy {
     /// Whether a persisted Retry-After boundary currently blocks this
     /// relationship's coordination.
     pub fn waiting(&self) -> bool {
+        self.waiting_at(now_unix_ms())
+    }
+
+    pub fn waiting_at(&self, now_ms: u64) -> bool {
         self.block
             .as_ref()
-            .is_some_and(|block| block.not_before_unix_ms > now_unix_ms())
+            .is_some_and(|block| block.not_before_unix_ms > now_ms)
     }
 
     /// Fold the newest diagnostic into the status, keeping an active
@@ -247,7 +252,7 @@ impl PeerRuntime {
 /// hold `&mut` on one peer while still reading shared node state, and so the
 /// per-relationship code cannot accidentally mutate node-level state.
 pub(super) struct NodeFacts<'a> {
-    pub ntfy_handle: Option<&'a NtfyHandle>,
+    pub ntfy_handle: Option<&'a DaemonNtfyHandle>,
     pub engines: Option<&'a PeerSet>,
     pub state: &'a StateDir,
     pub signing_key: &'a SigningKey,
@@ -260,6 +265,8 @@ pub(super) struct NodeFacts<'a> {
     /// Every overlay address in the mesh: ours and every peer's.
     pub forbidden_addresses: Vec<Ipv4Addr>,
     pub monotonic_ms: u64,
+    pub wall_unix_ms: u64,
+    pub wall_unix_us: u64,
     pub flags: u8,
     /// Signed-record expiry cap while THIS relationship's punch window is open.
     pub punch_offer_deadline: Option<u64>,
@@ -338,7 +345,7 @@ impl NodeFacts<'_> {
         let sequence = reserve_sequence(
             durable,
             peer.peer_cache.highest_seq().unwrap_or(0),
-            now_unix_us(),
+            self.wall_unix_us,
         )
         .map_err(|error| error.to_string())?;
         self.state
@@ -366,7 +373,8 @@ impl NodeFacts<'_> {
             );
         }
         let sequence = self.reserve_record_sequence(peer)?;
-        let (flags, _) = publication_validity(self.flags, self.punch_offer_deadline, now_unix_ms());
+        let now = self.wall_unix_ms;
+        let (flags, _) = publication_validity(self.flags, self.punch_offer_deadline, now);
         // A distinct higher sequence makes the alternative independently signed,
         // never a rewrite of an already signed snapshot. Reserve before signing.
         let fallback_sequence = if flags & FLAG_PUNCH_OFFER != 0 {
@@ -374,8 +382,6 @@ impl NodeFacts<'_> {
         } else {
             None
         };
-        // Durable storage may block: issue time and offer admission follow it.
-        let now = now_unix_ms();
         let (flags, expires_at) = publication_validity(flags, self.punch_offer_deadline, now);
         let sequence = if flags & FLAG_PUNCH_OFFER == 0 {
             fallback_sequence.unwrap_or(sequence)
@@ -431,9 +437,10 @@ impl NodeFacts<'_> {
         peer: &mut PeerRuntime,
         payload: &SignedPayload,
     ) -> Result<(Vec<DiscoveryUpdate>, VerifiedPayload), String> {
+        let now = self.wall_unix_ms;
         let policy = peer.record_policy(
             self.self_key,
-            now_unix_ms(),
+            now,
             self.stun_servers.clone(),
             self.own_endpoints(),
             self.forbidden_addresses.clone(),
@@ -446,7 +453,6 @@ impl NodeFacts<'_> {
             .map_err(|error| {
                 format!("signed payload rejected; not used as a candidate: {error}")
             })?;
-        let now = now_unix_ms();
         // Disjoint field borrows: `public` is mutated while the commit closure
         // mutably borrows `peer_cache`. Both belong to this one peer.
         let PeerRuntime {

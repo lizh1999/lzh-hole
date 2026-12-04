@@ -24,7 +24,7 @@ impl Daemon {
     }
 
     pub(super) fn publish_snapshot(&mut self) {
-        let now = now_unix_ms();
+        let now = self.wall_unix_ms();
         let snapshots = self
             .engines
             .as_ref()
