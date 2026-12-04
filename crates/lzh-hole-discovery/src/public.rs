@@ -406,14 +406,15 @@ impl PublicDiscovery {
             socket.mappings.remove(&oldest);
         }
         socket.mappings.insert(response.mapped, expires_at_ms);
-        // Record which destination produced which external port. This is the
-        // only place endpoint-dependent mapping can be told apart from
+        // Record which destination produced which external endpoint. This is
+        // the only place endpoint-dependent mapping can be told apart from
         // endpoint-independent mapping, and it costs no extra packet: the
         // server rotation already queries several destinations in turn.
         socket.samples.insert(
             request.server,
             MappingSample {
                 destination: *request.server.ip(),
+                mapped_ip: response.mapped.ip,
                 port: response.mapped.port,
                 observed_at_ms: now_ms,
             },

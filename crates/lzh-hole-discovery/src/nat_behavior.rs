@@ -1,11 +1,16 @@
 //! NAT mapping behaviour classification from multi-seed STUN observations.
 //!
 //! This is deliberately narrow. It answers exactly one question: does this
-//! socket's NAT reuse one external port for every destination, or allocate a
-//! different one per destination? That single bit decides which side of a
-//! hole punch a peer must play, and it is measurable with no new
-//! infrastructure at all -- the same retained data socket is already queried
-//! against several STUN servers in rotation.
+//! socket's NAT reuse one external endpoint -- address *and* port -- for every
+//! destination, or does the endpoint it presents change with the destination?
+//! That single bit decides which side of a hole punch a peer must play, and it
+//! is measurable with no new infrastructure at all -- the same retained data
+//! socket is already queried against several STUN servers in rotation.
+//!
+//! The external address is part of that question, not a diagnostic. A carrier
+//! NAT may preserve the port and still switch the public address per
+//! destination; the endpoint a peer must then send to is not the one STUN
+//! reported for this socket, so this host can only be the hard side of a punch.
 //!
 //! Filtering behaviour (endpoint-independent, address-dependent or
 //! address-and-port-dependent) is deliberately *not* measured here. That needs
@@ -95,12 +100,18 @@ impl MappingBehavior {
     }
 }
 
-/// One observation: a destination address and the external port the NAT chose
-/// for it.
+/// One observation: a destination address and the external endpoint the NAT
+/// chose for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappingSample {
     /// The destination address that was queried.
     pub destination: Ipv4Addr,
+    /// The external address the NAT used towards that destination.
+    ///
+    /// A NAT that keeps the port but switches the public address per
+    /// destination is not endpoint-independent, so this is evidence and not
+    /// merely a diagnostic.
+    pub mapped_ip: Ipv4Addr,
     /// The external port the NAT used towards that destination.
     pub port: u16,
     /// When this was observed, on the caller's monotonic clock.
@@ -116,6 +127,9 @@ pub struct NatProfile {
     pub distinct_destinations: u8,
     /// Distinct external ports seen across those destinations.
     pub distinct_ports: u8,
+    /// Distinct external endpoints (address and port) seen across those
+    /// destinations. This is what the verdict actually compares.
+    pub distinct_endpoints: u8,
 }
 
 impl NatProfile {
@@ -125,6 +139,7 @@ impl NatProfile {
             mapping: MappingBehavior::Unknown,
             distinct_destinations: 0,
             distinct_ports: 0,
+            distinct_endpoints: 0,
         }
     }
 }
@@ -141,6 +156,10 @@ impl Default for NatProfile {
 /// inside the coherence window of the newest sample overall. Two destinations
 /// that share an address cannot distinguish an address-dependent mapping from
 /// an endpoint-independent one, so at least two distinct addresses are needed.
+///
+/// The verdict compares whole external endpoints: one external address *and*
+/// port for every destination is endpoint-independent, and a changed address
+/// counts exactly like a changed port.
 pub fn classify_mapping(samples: &[MappingSample]) -> NatProfile {
     let Some(newest) = samples.iter().map(|s| s.observed_at_ms).max() else {
         return NatProfile::unknown();
@@ -164,12 +183,19 @@ pub fn classify_mapping(samples: &[MappingSample]) -> NatProfile {
             mapping: MappingBehavior::Unknown,
             distinct_destinations: destinations as u8,
             distinct_ports: 0,
+            distinct_endpoints: 0,
         };
     }
     let mut ports: Vec<u16> = latest.values().map(|sample| sample.port).collect();
     ports.sort_unstable();
     ports.dedup();
-    let mapping = if ports.len() == 1 {
+    let mut endpoints: Vec<(Ipv4Addr, u16)> = latest
+        .values()
+        .map(|sample| (sample.mapped_ip, sample.port))
+        .collect();
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    let mapping = if endpoints.len() == 1 {
         MappingBehavior::EndpointIndependent
     } else {
         MappingBehavior::EndpointDependent
@@ -178,6 +204,7 @@ pub fn classify_mapping(samples: &[MappingSample]) -> NatProfile {
         mapping,
         distinct_destinations: destinations as u8,
         distinct_ports: ports.len() as u8,
+        distinct_endpoints: endpoints.len() as u8,
     }
 }
 
@@ -222,11 +249,43 @@ mod tests {
     }
 
     fn sample(last: u8, port: u16, at: u64) -> MappingSample {
+        sample_with_ip(last, 200, port, at)
+    }
+
+    fn sample_with_ip(last: u8, mapped_last: u8, port: u16, at: u64) -> MappingSample {
         MappingSample {
             destination: ip(last),
+            mapped_ip: ip(mapped_last),
             port,
             observed_at_ms: at,
         }
+    }
+
+    #[test]
+    fn one_port_but_two_external_addresses_is_endpoint_dependent() {
+        // A carrier NAT that preserves the port and switches the public
+        // address per destination is not endpoint-independent: the endpoint a
+        // peer must send to is not the one STUN reported, so this host has to
+        // be the hard side.
+        let profile = classify_mapping(&[
+            sample_with_ip(1, 200, 51_000, 1_000),
+            sample_with_ip(2, 201, 51_000, 2_000),
+        ]);
+        assert_eq!(profile.mapping, MappingBehavior::EndpointDependent);
+        assert_eq!(profile.distinct_destinations, 2);
+        assert_eq!(profile.distinct_ports, 1);
+        assert_eq!(profile.distinct_endpoints, 2);
+    }
+
+    #[test]
+    fn one_external_endpoint_across_destinations_is_endpoint_independent() {
+        let profile = classify_mapping(&[
+            sample_with_ip(1, 200, 51_000, 1_000),
+            sample_with_ip(2, 200, 51_000, 2_000),
+            sample_with_ip(3, 200, 51_000, 3_000),
+        ]);
+        assert_eq!(profile.mapping, MappingBehavior::EndpointIndependent);
+        assert_eq!(profile.distinct_endpoints, 1);
     }
 
     #[test]
