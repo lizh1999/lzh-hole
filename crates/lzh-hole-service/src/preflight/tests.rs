@@ -54,7 +54,6 @@ impl Fixture {
             control_socket: temp.path().join("control/control.sock"),
             management_uid: fs::metadata(temp.path()).unwrap().uid(),
             interface: None,
-            bind_ip: None,
             udp_port: 51000,
             stun_seeds: vec!["8.8.8.8:3478".parse().unwrap()],
             ntfy: FileNtfyConfig {

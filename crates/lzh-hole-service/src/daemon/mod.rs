@@ -265,7 +265,6 @@ async fn run_async(
         ntfy = ntfy.with_resolver(NtfyResolver::new(GatewayDnsResolver::new(
             GatewayDnsConfig {
                 interface: daemon.resolved.config.interface.clone(),
-                bind_ip: daemon.resolved.config.bind_ip,
                 server: daemon.resolved.config.ntfy.dns_server,
             },
         )));

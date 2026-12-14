@@ -1,21 +1,21 @@
 ---
 name: lzh-hole 运维
-description: lzh-hole 多机 UDP 直连 mesh 的部署、升级、逐对配对、launchd 服务管理、doctor 排障与逐对验收。当需要安装/升级/卸载 lzh-hole 服务、向 home4 或 kuma 部署二进制、首次配对或新增一个 peer、查看 doctor、排查某一对不通、或做 TCP/UDP/ICMP 验收时使用。
+description: lzh-hole 多机 UDP 直连 mesh 的部署、升级、逐对配对、launchd 服务管理、doctor 排障与逐对验收。当需要安装/升级/卸载 lzh-hole 服务、向 home 或 kuma 部署二进制、首次配对或新增一个 peer、查看 doctor、排查某一对不通、或做 TCP/UDP/ICMP 验收时使用。
 ---
 
 # lzh-hole 运维
 
 ## 环境
 
-| 项 | 本机（公司） | home4 | kuma |
+| 项 | 本机（公司） | home | kuma |
 |---|---|---|---|
 | VIP | `10.203.0.1` | `10.203.0.2` | `10.203.0.3` |
-| 访问 | 本地 | `ssh home4`（经跳板，只用于部署、配对、启动和事后取证） | `ssh kuma`（同上） |
-| 远端工作目录 | — | `~/Workspace/hole`，不改名 | 同 home4 布局 |
+| 访问 | 本地 | `ssh home`（隧道 VIP，只用于事后取证与不重启隧道的操作）；`ssh home-local`（同一局域网，用于升级等会重启隧道的操作） | `ssh kuma`（隧道 VIP） |
+| 远端工作目录 | — | `~/Workspace/hole`，不改名 | 同 home 布局 |
 
 拓扑是**全互联**：三台机器两两之间各一条独立关系，共 3 条关系（mac–home、mac–kuma、home–kuma）。每条关系有自己的 PSK 和协调 topic；**不做转发**，mac 与 kuma 不通时不会借道 home。
 
-在家中同一局域网时，管理连接使用 `ssh home-local`（SSH 配置通过 mDNS 解析）；下文部署命令中的 `home4` 相应替换为 `home-local`。`ssh home` 指向隧道 VIP `10.203.0.2`，不用于需要重启隧道的部署操作。远端目录仍为 `~/Workspace/hole`。运行时发现、候选交换和恢复不依赖 SSH。
+home 没有带外中转通道：管理连接只有 `ssh home`（隧道 VIP `10.203.0.2`）和 `ssh home-local`（SSH 配置通过 mDNS 解析，仅在家中同一局域网可用）。会重启隧道的操作（升级、卸载、重启服务）必须用 `ssh home-local` 在同一局域网内执行；用 `ssh home` 做这些操作会在 bootout 时断开，隧道若没起来就失去联系。远端目录仍为 `~/Workspace/hole`。运行时发现、候选交换和恢复不依赖 SSH。
 
 两端安装位置相同：
 
@@ -33,7 +33,7 @@ description: lzh-hole 多机 UDP 直连 mesh 的部署、升级、逐对配对�
 
 ## 硬性规则
 
-- 只在本机构建；只向 home4 传本机生成的二进制，不传源码/测试/脚本，不在 home4 执行 cargo。
+- 只在本机构建；只向 home 传本机生成的二进制，不传源码/测试/脚本，不在 home 执行 cargo。
 - 运行时发现、候选交换和恢复不得依赖 SSH；不得手填本次公网端口冒充发现；不增加 SSH/TCP/TURN/DERP 业务兜底。
 - 不改默认路由、DNS、PF 或现有 VPN，不开放家庭 LAN。
 - **禁止删除 `ntfy-pacing.json`** 或 state 目录来绕限流；不得换 key/IP/topic 绕限流。
@@ -89,7 +89,8 @@ description: lzh-hole 多机 UDP 直连 mesh 的部署、升级、逐对配对�
 从模板生成 `/etc/lzh-hole/config.toml`，按实际环境修改：
 
 - `management_uid`：管理员 `id -u`。
-- `interface` / `bind_ip`：默认省略，由 daemon 保留有界物理接口/IPv4 socket 集合；LAN 可使用没有公网路由的接口，公网候选按真实出口路由筛选。仅在必须限制接口或地址时填写。
+- `interface`：默认省略，由 daemon 保留有界物理接口/IPv4 socket 集合；LAN 可使用没有公网路由的接口，公网候选按真实出口路由筛选。仅在必须限制接口时填写。
+- 配置里**没有 `bind_ip`**：物理源地址由 daemon 在所选接口上自行选择。带 `bind_ip` 的旧配置会被直接拒绝，必须删掉该行。
 - `[lan].enabled`：默认 `true`，通过 Bonjour 发现同网段 RFC1918 候选；仍须认证握手和当前路径 PONG 才能上线。旧配置无需增加此节。
 - `stun_seeds`：1 个以上数值公网 IPv4:port，部署前确认可用。
 - `[ntfy]` **没有 topic 字段**：每条关系的 topic 由 daemon 从 finalized 配对状态推导。带 `topic` 的旧配置会被直接拒绝，必须删掉该行。
@@ -135,10 +136,10 @@ sudo grep -E 'peer 10\.203\.0\.3' /var/log/lzh-hole/daemon.stderr.log | tail -n 
 ## 升级流程
 
 1. 本机构建与离线检查（命令见项目 `AGENTS.md`），记录 `shasum -a 256 target/release/lzh-hole`。
-2. 传输到 home4：`scp target/release/lzh-hole home4:~/Workspace/hole/lzh-hole.new`。
+2. 传输到 home：`scp target/release/lzh-hole home-local:~/Workspace/hole/lzh-hole.new`。home 没有带外中转通道，升级必须在 home 所在局域网内用 `home-local` 执行；走隧道 VIP 的 `home` 会在 bootout 时断开。
 3. **独立核对**远端 SHA256（传输工具退出码不可信，SCP 可能传完后超时）：
-   `ssh home4 'shasum -a 256 ~/Workspace/hole/lzh-hole.new'`。
-4. 先升级 home4（bootout → 等待清理 → `sudo install -m 0755 -o root -g wheel` 覆盖 `/usr/local/libexec/lzh-hole` → bootstrap），再升级本机，便于确认新旧互通。删除远端 `.new` 临时文件。
+   `ssh home-local 'shasum -a 256 ~/Workspace/hole/lzh-hole.new'`。
+4. 先升级 home（bootout → 等待清理 → `sudo install -m 0755 -o root -g wheel` 覆盖 `/usr/local/libexec/lzh-hole` → bootstrap），再升级本机，便于确认新旧互通。删除远端 `.new` 临时文件。
 5. 两端核对 `/usr/local/libexec/lzh-hole` 的 SHA256 与本机构建一致。
 6. 等待双方 doctor 显示 healthy 后执行验收。ntfy 限流已持久化，重启后可能需等待 `not_before_unix_ms`；不要为加速而删除 pacing 文件。
 

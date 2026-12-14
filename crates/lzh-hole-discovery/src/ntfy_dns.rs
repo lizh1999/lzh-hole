@@ -46,8 +46,6 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub struct GatewayDnsConfig {
     /// Physical interface to pin the DNS socket to. None selects one.
     pub interface: Option<String>,
-    /// Source address to bind. None selects one on the chosen interface.
-    pub bind_ip: Option<Ipv4Addr>,
     /// Resolver to ask. None uses the chosen interface default gateway.
     pub server: Option<SocketAddrV4>,
 }
@@ -58,7 +56,7 @@ pub struct QueryPlan {
     /// Interface the DNS socket is pinned to.
     pub interface: String,
     /// Source address the DNS socket binds.
-    pub bind_ip: Ipv4Addr,
+    pub source_ip: Ipv4Addr,
     /// Server that will be asked.
     pub server: SocketAddrV4,
 }
@@ -153,7 +151,7 @@ async fn resolve_host(
             attempts: PLAN_ATTEMPTS,
             attempt_timeout: PLAN_ATTEMPT_TIMEOUT,
         };
-        let query = dns::query_a_with(&plan.interface, plan.bind_ip, plan.server, host, options);
+        let query = dns::query_a_with(&plan.interface, plan.source_ip, plan.server, host, options);
         // A server that never answers must not consume the budget of the
         // servers behind it, so each one is bounded on its own as well.
         match tokio::time::timeout(remaining.min(PLAN_TIMEOUT), query).await {
@@ -232,7 +230,7 @@ fn plan_queries_with(
     } in ordered
     {
         for server in servers_for(config, &leased, gateway) {
-            match plan_for_server_with(snapshot, server, config.bind_ip, &mut read_sources) {
+            match plan_for_server_with(snapshot, server, &mut read_sources) {
                 Ok(plan) => {
                     if !plans.contains(&plan) {
                         plans.push(plan);
@@ -279,14 +277,13 @@ fn servers_for(
 fn plan_for_server_with(
     snapshot: &InterfacePrefixes,
     server: SocketAddrV4,
-    bind_ip: Option<Ipv4Addr>,
     read_sources: &mut impl FnMut(Ipv4Addr) -> std::io::Result<BTreeSet<(u32, Ipv4Addr)>>,
 ) -> Result<QueryPlan, ResolveError> {
     let sources = read_sources(*server.ip())?;
-    let bind_ip = choose_source(snapshot, &sources, *server.ip(), bind_ip)?;
+    let source_ip = choose_source(snapshot, &sources, *server.ip())?;
     Ok(QueryPlan {
         interface: snapshot.interface.name.clone(),
-        bind_ip,
+        source_ip,
         server,
     })
 }
@@ -342,7 +339,6 @@ fn choose_source(
     snapshot: &InterfacePrefixes,
     sources: &BTreeSet<(u32, Ipv4Addr)>,
     server: Ipv4Addr,
-    bind_ip: Option<Ipv4Addr>,
 ) -> Result<Ipv4Addr, ResolveError> {
     let index = snapshot.interface.index;
     let usable = |address: Ipv4Addr| !address.is_loopback() && sources.contains(&(index, address));
@@ -356,31 +352,25 @@ fn choose_source(
         interface: snapshot.interface.name.clone(),
         server,
     };
-    match bind_ip {
-        Some(address) if usable(address) => Ok(address),
-        Some(_) => Err(refuse()),
-        None => {
-            // An address on the server own link is preferred, so an unrelated
-            // alias that merely happens to have a route cannot win by accident.
-            let mut linked: Vec<Ipv4Addr> = snapshot
-                .interface
-                .ipv4
-                .iter()
-                .copied()
-                .filter(|address| usable(*address) && on_link(*address))
-                .collect();
-            let mut routed: Vec<Ipv4Addr> = snapshot
-                .interface
-                .ipv4
-                .iter()
-                .copied()
-                .filter(|address| usable(*address) && !on_link(*address))
-                .collect();
-            linked.sort_unstable();
-            routed.sort_unstable();
-            linked.into_iter().chain(routed).next().ok_or_else(refuse)
-        }
-    }
+    // An address on the server own link is preferred, so an unrelated
+    // alias that merely happens to have a route cannot win by accident.
+    let mut linked: Vec<Ipv4Addr> = snapshot
+        .interface
+        .ipv4
+        .iter()
+        .copied()
+        .filter(|address| usable(*address) && on_link(*address))
+        .collect();
+    let mut routed: Vec<Ipv4Addr> = snapshot
+        .interface
+        .ipv4
+        .iter()
+        .copied()
+        .filter(|address| usable(*address) && !on_link(*address))
+        .collect();
+    linked.sort_unstable();
+    routed.sort_unstable();
+    linked.into_iter().chain(routed).next().ok_or_else(refuse)
 }
 
 #[cfg(test)]

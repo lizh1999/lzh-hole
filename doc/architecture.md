@@ -131,7 +131,7 @@ Bonjour 使用 `_lzh-hole._udp.local.`，TXT 为 `v=1`、`pk`、`addr`，SRV por
 ## 6. 自动恢复
 
 - engine 在健康失效、确认超时或 sequence 耗尽时自动重建 session。
-- 接口、所有 IPv4 alias/真实掩码和路由每 5 秒复查。自动模式优先同接口公网路由，然后失败计数/index；LAN 开启时保留无 WAN 路由的物理接口。显式 `interface`/`bind_ip` 严格限定候选，最多成功绑定 8 个 sockets。
+- 接口、所有 IPv4 alias/真实掩码和路由每 5 秒复查。自动模式优先同接口公网路由，然后失败计数/index；LAN 开启时保留无 WAN 路由的物理接口。显式 `interface` 严格限定候选，最多成功绑定 8 个 sockets。
 - 只移除实际消失或接收失败的 transport，其他 sockets/session 不全局重建。STUN/ntfy/Bonjour 故障独立退避，不作为 socket 消失证据。启动时没有可用物理接口也保留 daemon/control，等待后续拓扑恢复。
 - Bonjour native refs/events、候选、重试和队列都有上限；接口撤销立即取消相应注册/浏览。native 扫描期限跨 select 取消保留，单条坏记录不取消其他服务；持续 PTR 存在时有界重解析补充 TTL。
 - 打洞失败后按 30 秒起、指数至 15 分钟退避重试；接口消失立即关闭该接口上的全部打洞 socket 并取消进行中的尝试。晋升失败（如 8 个 transport 已满）时关闭打洞 socket 并如实报告，绝不驱逐正在工作的数据面 socket。
@@ -171,7 +171,7 @@ cargo xtask dist
 
 失败时自动恢复旧二进制与原服务状态，但不回滚私密状态；清理或回滚失败则明确失败并保留 `/usr/local/libexec/.lzh-hole-install.lock` 内的备份，供人工恢复，不盲删网络资源或绕过 pacing。正常成功/回滚后删除临时备份。并发安装或上次遗留恢复目录会被拒绝。
 
-home4 仍只接收本机生成的二进制，经 `ssh home4` 或 `ssh home-local` 按现有流程部署；本打包工具不包含 SSH 自动部署，不授权上传源码或脚本。
+home 仍只接收本机生成的二进制，经 `ssh home-local`（同一局域网）或隧道 VIP 的 `ssh home`（仅不重启隧道的操作）按现有流程部署；本打包工具不包含 SSH 自动部署，不授权上传源码或脚本。
 
 ## 9. 离线测试范围
 

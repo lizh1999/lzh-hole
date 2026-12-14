@@ -68,7 +68,6 @@ fn service_config(
         control_socket,
         management_uid: effective_uid(),
         interface: interface.map(str::to_owned),
-        bind_ip: None,
         udp_port: 51000,
         stun_seeds: vec![SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 3478)],
         ntfy: FileNtfyConfig {
@@ -455,15 +454,6 @@ fn automatic_interface_rotation_reaches_a_third_candidate_and_respects_binding()
         ["en7", "en0", "en3"]
     );
 
-    let mut bound = resolved.clone();
-    bound.config.bind_ip = Some(Ipv4Addr::new(192, 168, 8, 164));
-    failures.insert("en7".to_owned(), 99);
-    let ordered =
-        lifecycle::ordered_physical_interfaces_from(&interfaces, &routed, &bound, &failures)
-            .unwrap();
-    assert_eq!(ordered.len(), 1);
-    assert_eq!(ordered[0].0, "en7");
-
     let explicit = resolved_for_test(Some("en7"));
     let ordered = lifecycle::ordered_physical_interfaces_from(
         &interfaces,
@@ -517,7 +507,7 @@ async fn stun_timeout_does_not_rebuild_the_data_transport() {
 }
 
 #[test]
-fn offline_lan_interfaces_keep_all_ipv4_aliases_and_explicit_limits() {
+fn offline_lan_interfaces_keep_all_ipv4_aliases_and_reject_when_lan_disabled() {
     let mut home = physical("en0", 14, Ipv4Addr::new(192, 168, 1, 2));
     home.ipv4.push(Ipv4Addr::new(192, 168, 31, 156));
     let interfaces = vec![home];
@@ -533,12 +523,6 @@ fn offline_lan_interfaces_keep_all_ipv4_aliases_and_explicit_limits() {
             ("en0".to_owned(), Ipv4Addr::new(192, 168, 1, 2)),
             ("en0".to_owned(), Ipv4Addr::new(192, 168, 31, 156)),
         ]
-    );
-    resolved.config.bind_ip = Some(Ipv4Addr::new(192, 168, 31, 156));
-    assert_eq!(
-        lifecycle::ordered_physical_interfaces_from(&interfaces, &routes, &resolved, &failures,)
-            .unwrap(),
-        vec![("en0".to_owned(), Ipv4Addr::new(192, 168, 31, 156))]
     );
     resolved.config.lan.enabled = false;
     assert!(

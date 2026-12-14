@@ -310,17 +310,17 @@ fn read_name(message: &[u8], start: usize) -> Result<(String, usize), DnsError> 
 /// STUN mapping: a different source port is a different mapping.
 pub async fn query_a(
     interface: &str,
-    bind_ip: Ipv4Addr,
+    source_ip: Ipv4Addr,
     server: SocketAddrV4,
     host: &str,
 ) -> Result<Vec<Ipv4Addr>, DnsError> {
-    query_a_with(interface, bind_ip, server, host, DnsOptions::default()).await
+    query_a_with(interface, source_ip, server, host, DnsOptions::default()).await
 }
 
 /// The same lookup with an explicit, still bounded, attempt budget.
 pub async fn query_a_with(
     interface: &str,
-    bind_ip: Ipv4Addr,
+    source_ip: Ipv4Addr,
     server: SocketAddrV4,
     host: &str,
     options: DnsOptions,
@@ -333,7 +333,7 @@ pub async fn query_a_with(
     encode_a_query(id, host, &mut query)?;
 
     let socket =
-        AsyncPhysicalSocket::open(interface, bind_ip, 0).map_err(|source| DnsError::Socket {
+        AsyncPhysicalSocket::open(interface, source_ip, 0).map_err(|source| DnsError::Socket {
             interface: interface.to_owned(),
             source,
         })?;

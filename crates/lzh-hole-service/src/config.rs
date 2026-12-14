@@ -135,9 +135,6 @@ pub struct ServiceConfig {
     /// Physical interface name. None asks the platform layer to select one.
     #[serde(default)]
     pub interface: Option<String>,
-    /// Optional local IPv4 on the selected physical interface.
-    #[serde(default)]
-    pub bind_ip: Option<Ipv4Addr>,
     /// Fixed, non-zero local UDP port for the long-lived physical socket.
     pub udp_port: u16,
     /// Numeric public IPv4 STUN endpoints, not DNS names and never peer addresses.
@@ -312,15 +309,6 @@ fn validate_interface(interface: &str) -> Result<(), ConfigError> {
         )));
     }
     Ok(())
-}
-
-fn validate_local_bind_ip(ip: Ipv4Addr) -> Result<(), ConfigError> {
-    match candidate::classify(ip) {
-        None | Some(EndpointReject::Private | EndpointReject::Cgnat) => Ok(()),
-        Some(reason) => Err(invalid(format!(
-            "bind_ip {ip} is not a usable physical-interface address: {reason}"
-        ))),
-    }
 }
 
 fn validate_ntfy(config: &NtfyConfig) -> Result<(), ConfigError> {
@@ -502,9 +490,6 @@ impl ServiceConfig {
         if let Some(interface) = &self.interface {
             validate_interface(interface)?;
         }
-        if let Some(ip) = self.bind_ip {
-            validate_local_bind_ip(ip)?;
-        }
         if self.udp_port == 0 {
             return Err(invalid("udp_port must be fixed and non-zero"));
         }
@@ -610,13 +595,6 @@ impl ServiceConfig {
         }
 
         let self_vip = self_vip.expect("at least one relationship was resolved");
-        if let Some(bind_ip) = self.bind_ip
-            && (bind_ip == self_vip || peers.iter().any(|peer| peer.peer_vip == bind_ip))
-        {
-            return Err(invalid(
-                "physical bind_ip must not collide with any overlay VIP",
-            ));
-        }
         peers.sort_unstable_by_key(ResolvedPeer::relationship_id);
         Ok(ResolvedConfig {
             config: self,
@@ -715,6 +693,13 @@ base_url = "https://ntfy.sh"
             "management_uid = 501\nself_vip = \"10.0.0.9\"",
         );
         assert!(ServiceConfig::from_toml(&with_vip).is_err());
+        // The physical source address is chosen by the daemon, so a pinned one
+        // is an unknown field rather than something an operator can override.
+        let with_bind_ip = VALID_TOML.replace(
+            "management_uid = 501",
+            "management_uid = 501\nbind_ip = \"192.168.8.164\"",
+        );
+        assert!(ServiceConfig::from_toml(&with_bind_ip).is_err());
         // The ntfy topic is derived from the relationship, so a hand-written one
         // is an unknown field rather than something an operator can point at
         // another relationship's coordination stream.
@@ -737,13 +722,6 @@ base_url = "https://ntfy.sh"
 
     #[test]
     fn rejects_broad_or_fake_network_inputs() {
-        for ip in ["198.18.0.1", "127.0.0.1", "0.0.0.0", "224.0.0.1"] {
-            let text = VALID_TOML.replace(
-                "interface = \"en0\"",
-                &format!("interface = \"en0\"\nbind_ip = \"{ip}\""),
-            );
-            assert!(ServiceConfig::from_toml(&text).is_err(), "bind_ip {ip}");
-        }
         for endpoint in ["198.18.0.1:3478", "192.168.1.1:3478", "127.0.0.1:3478"] {
             let text = VALID_TOML.replace(
                 "\"8.8.8.8:3478\", \"1.1.1.1:3478\"",
@@ -959,26 +937,5 @@ base_url = "https://ntfy.sh"
                 "dns_server {server}"
             );
         }
-    }
-
-    #[test]
-    fn physical_bind_may_be_rfc1918_but_not_a_vip() {
-        let text = VALID_TOML.replace(
-            "interface = \"en0\"",
-            "interface = \"en0\"\nbind_ip = \"192.168.8.164\"",
-        );
-        let config = ServiceConfig::from_toml(&text).unwrap();
-
-        // Colliding with our own overlay address.
-        let mut own = relationship();
-        own.self_vip = "192.168.8.164".to_owned();
-        assert!(config.clone().resolve(vec![own]).is_err());
-
-        // Colliding with any peer's overlay address, not just the first one.
-        let peers = vec![
-            peer_relationship(0x11, 4, "10.203.0.1", "10.203.0.2"),
-            peer_relationship(0x22, 5, "10.203.0.1", "192.168.8.164"),
-        ];
-        assert!(config.resolve(peers).is_err());
     }
 }

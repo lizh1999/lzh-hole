@@ -59,12 +59,12 @@ pub struct PhysicalSocket {
 }
 
 impl PhysicalSocket {
-    /// Open a socket bound to `bind_ip:port` and pinned to `interface`.
+    /// Open a socket bound to `local_ip:port` and pinned to `interface`.
     ///
     /// `port` may be 0 to let the kernel choose. The bound interface is read
     /// back and verified, so a silent failure cannot leave us believing we are
     /// pinned when we are not.
-    pub fn open(interface: &str, bind_ip: Ipv4Addr, port: u16) -> io::Result<Self> {
+    pub fn open(interface: &str, local_ip: Ipv4Addr, port: u16) -> io::Result<Self> {
         let ifindex = super::interface::interface_index(interface)?;
         let ifindex_nonzero = NonZeroU32::new(ifindex).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "interface index must not be zero")
@@ -87,7 +87,7 @@ impl PhysicalSocket {
             return Err(last_error());
         }
 
-        let want = SocketAddrV4::new(bind_ip, port);
+        let want = SocketAddrV4::new(local_ip, port);
         socket.bind(&SockAddr::from(want))?;
 
         // socket2 has no IP_BOUND_IF getter. Read it back explicitly; a silent
@@ -255,8 +255,8 @@ impl AsyncPhysicalSocket {
     }
 
     /// Open and register a physical socket in one step.
-    pub fn open(interface: &str, bind_ip: Ipv4Addr, port: u16) -> io::Result<Self> {
-        PhysicalSocket::open(interface, bind_ip, port)?.into_async()
+    pub fn open(interface: &str, local_ip: Ipv4Addr, port: u16) -> io::Result<Self> {
+        PhysicalSocket::open(interface, local_ip, port)?.into_async()
     }
 
     /// Access the synchronous owner for address and interface information.

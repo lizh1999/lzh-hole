@@ -189,23 +189,13 @@ fn a_resolver_on_another_subnet_is_reachable_through_the_interface_route() {
     let leased = Ipv4Addr::new(192, 168, 0, 252);
     let routed = sources(&[(26, Ipv4Addr::new(192, 168, 8, 164))]);
     assert_eq!(
-        choose_source(&interface, &routed, leased, None).unwrap(),
-        Ipv4Addr::new(192, 168, 8, 164)
-    );
-    assert_eq!(
-        choose_source(
-            &interface,
-            &routed,
-            leased,
-            Some(Ipv4Addr::new(192, 168, 8, 164))
-        )
-        .unwrap(),
+        choose_source(&interface, &routed, leased).unwrap(),
         Ipv4Addr::new(192, 168, 8, 164)
     );
     // Without a route the same address is refused, so a dead alias cannot be
     // used just because it happens to be configured.
     assert!(matches!(
-        choose_source(&interface, &BTreeSet::new(), leased, None),
+        choose_source(&interface, &BTreeSet::new(), leased),
         Err(ResolveError::NoSource { .. })
     ));
 }
@@ -218,16 +208,10 @@ fn an_alias_on_the_server_own_link_wins_over_an_unrelated_routable_alias() {
     let dual = snapshot("en0", 14, &[(wan, 24), (lan, 24)], true, false, false);
     let both = sources(&[(14, wan), (14, lan)]);
     // Both aliases have a route; the one that shares the server link wins.
-    assert_eq!(choose_source(&dual, &both, gateway, None).unwrap(), lan);
-    // An explicitly bound address that has no route is still refused.
-    let only_lan = sources(&[(14, lan)]);
-    assert!(matches!(
-        choose_source(&dual, &only_lan, gateway, Some(wan)),
-        Err(ResolveError::NoSource { .. })
-    ));
+    assert_eq!(choose_source(&dual, &both, gateway).unwrap(), lan);
     // A source on another interface never satisfies this interface.
     assert!(matches!(
-        choose_source(&dual, &sources(&[(15, lan)]), gateway, None),
+        choose_source(&dual, &sources(&[(15, lan)]), gateway),
         Err(ResolveError::NoSource { .. })
     ));
 }
@@ -251,7 +235,7 @@ fn a_loopback_address_is_never_a_dns_source() {
     ]);
     let server = Ipv4Addr::new(192, 168, 31, 1);
     assert_eq!(
-        choose_source(&interface, &both, server, None).unwrap(),
+        choose_source(&interface, &both, server).unwrap(),
         Ipv4Addr::new(192, 168, 31, 10)
     );
 }
@@ -268,7 +252,6 @@ fn inspect_query_plans() {
     for name in ["en0", "en1", "en7", "awdl0", "lo0", "utun0"] {
         let resolver = GatewayDnsResolver::new(GatewayDnsConfig {
             interface: Some(name.to_owned()),
-            bind_ip: None,
             server: None,
         });
         println!("{name}: {:?}", resolver.plans());
@@ -329,7 +312,6 @@ fn interfaces_with_a_default_gateway_outrank_gatewayless_adapters() {
 async fn an_unusable_plan_fails_before_any_packet_is_sent() {
     let resolver = GatewayDnsResolver::new(GatewayDnsConfig {
         interface: Some("definitely-not-an-interface".to_owned()),
-        bind_ip: None,
         server: None,
     });
     assert!(matches!(

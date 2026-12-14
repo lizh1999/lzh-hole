@@ -1837,7 +1837,6 @@ mod tests {
             // Daemon::new never binds the control socket; only run_async does.
             management_uid: 0,
             interface: None,
-            bind_ip: None,
             udp_port: 51000,
             stun_seeds: vec![
                 "8.8.8.8:3478".parse().unwrap(),

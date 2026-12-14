@@ -725,7 +725,6 @@ pub(super) fn ordered_physical_interfaces_from(
                 interface.is_physical_candidate()
                     && !interface.is_loopback
                     && (config.lan.enabled || routed.contains(&interface.index))
-                    && config.bind_ip.is_none_or(|ip| interface.ipv4.contains(&ip))
             })
             .collect(),
     };
@@ -744,17 +743,8 @@ pub(super) fn ordered_physical_interfaces_from(
                 chosen.name
             )));
         }
-        if let Some(ip) = config.bind_ip
-            && !chosen.ipv4.contains(&ip)
-        {
-            return Err(DaemonError::Network(format!(
-                "bind_ip {ip} is not configured on {}",
-                chosen.name
-            )));
-        }
         for ip in &chosen.ipv4 {
-            if config.bind_ip.is_some_and(|bound| bound != *ip)
-                || overlay.contains(ip)
+            if overlay.contains(ip)
                 || !matches!(
                     lzh_hole_discovery::candidate::classify(*ip),
                     None | Some(

@@ -48,7 +48,7 @@ cargo run --locked --offline --bin lzh-hole -- pair --help
 新增行为补针对性回归测试；使用 rustfmt 和已有 Rust 命名、错误处理风格。
 lint 统一在 `[workspace.lints]`：`unsafe` 只允许出现在 net/store/control/service，每处须有 `// SAFETY:` 注释。
 不得用 `| tail` 等管道掩盖构建或测试退出码；报告实际命令、退出码与测试结果。
-默认测试不得发布公网记录、访问 home4 或执行特权操作；网络实验必须显式启用。
+默认测试不得发布公网记录、访问 home 或执行特权操作；网络实验必须显式启用。
 
 ## 协作与改动边界
 
@@ -56,8 +56,8 @@ lint 统一在 `[workspace.lints]`：`unsafe` 只允许出现在 net/store/contr
 代码托管于私有仓库 `lizh1999/lzh-hole`（分支 `main`）。只提交源码、文档与模板，不提交构建产物、二进制、运行记录或任何秘密；提交前运行完整本地验证。
 不保留历史文档：版本历史只存在于 Git 提交中，不写变更日志、版本哈希表、实验报告或运行记录；`doc/status.md` 只写当前仍存在的问题，问题解决即删除条目。
 部署、配对、服务管理、排障与验收按 `lzh-hole-ops` skill 执行。
-本地工作区为 `/Users/minimax/Workspace/lzh-hole`，home4 仍使用 `~/Workspace/hole`，不改远端目录名。
-只向 home4 部署本地生成的二进制，不上传源码、测试或构建脚本，不在 home4 执行 cargo。
+本地工作区为 `/Users/minimax/Workspace/lzh-hole`，home 仍使用 `~/Workspace/hole`，不改远端目录名。
+只向 home 部署本地生成的二进制，不上传源码、测试或构建脚本，不在 home 执行 cargo。
 首次配对文件通过管理 SSH 交换已获明确授权；这不授权无关文件传输或把秘密放入诊断包。
 SSH 仅可用于部署、配对、启动和事后取证；运行时发现、候选交换和恢复不得依赖它。
 

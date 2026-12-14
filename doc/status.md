@@ -2,7 +2,7 @@
 
 ## 未验证的能力
 
-- 多机 mesh 的真实三机部署已实测：mac/home4/kuma 三条关系、六个方向都取得 direct_reachable、currently_healthy 与透明承载证据（ICMP 20/20、TCP 64 KiB 与 UDP 512 B 双端 SHA256 一致），单 actor 多 topic 限流在真实三机上未随关系数放大。仍未取得证据的是公网 P0 资格、长期稳定性与故障恢复，见下。
+- 多机 mesh 的真实三机部署已实测：mac/home/kuma 三条关系、六个方向都取得 direct_reachable、currently_healthy 与透明承载证据（ICMP 20/20、TCP 64 KiB 与 UDP 512 B 双端 SHA256 一致），单 actor 多 topic 限流在真实三机上未随关系数放大。仍未取得证据的是公网 P0 资格、长期稳定性与故障恢复，见下。
 
 - 公网完全不可用时的真实双机 LAN 独立冷启动尚未实测；当前有对应离线回归测试。
 - 真实休眠/唤醒、系统重启、物理换网后的自动恢复，以及长期稳定性均未验证通过。服务进程重启不等于系统重启。
