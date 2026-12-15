@@ -36,7 +36,9 @@ home 没有带外中转通道：管理连接只有 `ssh home`（隧道 VIP `10.2
 - 只在本机构建；只向 home 传本机生成的二进制，不传源码/测试/脚本，不在 home 执行 cargo。
 - 运行时发现、候选交换和恢复不得依赖 SSH；不得手填本次公网端口冒充发现；不增加 SSH/TCP/TURN/DERP 业务兜底。
 - 不改默认路由、DNS、PF 或现有 VPN，不开放家庭 LAN。
-- **禁止删除 `ntfy-pacing.json`** 或 state 目录来绕限流；不得换 key/IP/topic 绕限流。
+- 默认**禁止删除 `ntfy-pacing.json`** 或 state 目录来绕限流；不得换 key/IP/topic 绕限流。
+  仅在用户逐次明确授权时可删除 `ntfy-pacing.json`：先在 `/var/db/lzh-hole/` 留一份 0600 备份，
+  且必须先停 daemon（运行中删除不改变内存预算，下次落盘会重建）；state 目录本身仍然禁止删除。
 - 卸载时默认不删 `/var/db/lzh-hole` 与 `/etc/lzh-hole/config.toml`（身份、PSK、durable seq 不可恢复）。
 - PSK、私钥、offer 文件内容不得进入 argv、环境变量、日志、对话输出或任何附件。
 - 以下操作每次都需要用户明确确认，不能从“继续”推定：首次安装/卸载系统服务、创建 TUN、特权 helper、真实休眠/换网/系统重启测试。常规升级也要先告知将重启两端服务。
@@ -141,7 +143,7 @@ sudo grep -E 'peer 10\.203\.0\.3' /var/log/lzh-hole/daemon.stderr.log | tail -n 
    `ssh home-local 'shasum -a 256 ~/Workspace/hole/lzh-hole.new'`。
 4. 先升级 home（bootout → 等待清理 → `sudo install -m 0755 -o root -g wheel` 覆盖 `/usr/local/libexec/lzh-hole` → bootstrap），再升级本机，便于确认新旧互通。删除远端 `.new` 临时文件。
 5. 两端核对 `/usr/local/libexec/lzh-hole` 的 SHA256 与本机构建一致。
-6. 等待双方 doctor 显示 healthy 后执行验收。ntfy 限流已持久化，重启后可能需等待 `not_before_unix_ms`；不要为加速而删除 pacing 文件。
+6. 等待双方 doctor 显示 healthy 后执行验收。ntfy 限流已持久化，重启后可能需等待 `not_before_unix_ms`；默认不要为加速而删除 pacing 文件，仅在用户逐次明确授权时按硬性规则里的例外执行（先备份、先停 daemon）。
 
 ## 卸载
 

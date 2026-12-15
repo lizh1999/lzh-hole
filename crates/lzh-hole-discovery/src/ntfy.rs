@@ -416,11 +416,13 @@ pub(crate) enum StreamMessage {
     /// One bounded NDJSON line, or its framing failure.
     Line {
         relationship: RelationshipId,
+        reader: CancellationToken,
         line: Result<String, LinesCodecError>,
     },
     /// The stream ended or failed; only the actor decides when to reconnect.
     Closed {
         relationship: RelationshipId,
+        reader: CancellationToken,
         detail: String,
     },
 }
@@ -442,6 +444,7 @@ async fn read_stream(
         let (message, closed) = match next {
             None => (
                 StreamMessage::Closed {
+                    reader: token.clone(),
                     relationship,
                     detail: "server closed NDJSON stream".to_owned(),
                 },
@@ -449,6 +452,7 @@ async fn read_stream(
             ),
             Some(Err(error)) => (
                 StreamMessage::Closed {
+                    reader: token.clone(),
                     relationship,
                     detail: error.to_string(),
                 },
@@ -456,6 +460,7 @@ async fn read_stream(
             ),
             Some(Ok(line)) => (
                 StreamMessage::Line {
+                    reader: token.clone(),
                     relationship,
                     line: Ok(line),
                 },
@@ -684,6 +689,7 @@ struct ActorState {
     last: Option<NtfyOperation>,
     capacity: usize,
     commands_closed: bool,
+    dns_retry: Option<PacingDeadline>,
 }
 
 impl ActorState {
@@ -699,6 +705,7 @@ impl ActorState {
             last: None,
             capacity,
             commands_closed: false,
+            dns_retry: None,
         }
     }
 
@@ -842,6 +849,14 @@ impl NtfyTransport {
             self.drain_streams(&mut state, &mut lines_rx).await?;
             self.expire_idle(&mut state).await?;
             self.drain_commands(&mut state).await?;
+            let now = PacingClock::now();
+            if let Some(at) = state.dns_retry
+                && !at.remaining(now).is_zero()
+            {
+                self.wait_for_change(&mut state, &mut lines_rx, Some(at.ready_at(now)?))
+                    .await?;
+                continue;
+            }
             let ready = state.ready_publishes();
             let decision = next_host_operation(
                 &state.scheduler,
@@ -875,6 +890,7 @@ impl NtfyTransport {
             return Ok(false);
         }
         self.emit(NtfyEvent::PublishFailed {
+            sent_nothing: true,
             relationship: command.relationship,
             kind: command.payload.kind(),
             request_id: command.payload.request_id(),
@@ -891,6 +907,12 @@ impl NtfyTransport {
             if state.pending[index].superseded.is_cancelled() {
                 let command = state.pending.remove(index).expect("valid index");
                 self.discard_superseded(&command).await?;
+            } else if state.pending[index]
+                .payload_for_publish(SystemTime::now())
+                .is_err()
+            {
+                let command = state.pending.remove(index).expect("valid index");
+                self.admitted_payload(&command).await?;
             } else {
                 index += 1;
             }
@@ -921,7 +943,10 @@ impl NtfyTransport {
         state: &mut ActorState,
         lines_rx: &mut mpsc::Receiver<StreamMessage>,
     ) -> Result<(), NtfyError> {
-        while let Ok(message) = lines_rx.try_recv() {
+        for _ in 0..stream_capacity(self.capacity) {
+            let Ok(message) = lines_rx.try_recv() else {
+                break;
+            };
             self.handle_stream_message(state, message).await?;
         }
         Ok(())
@@ -932,15 +957,27 @@ impl NtfyTransport {
         state: &mut ActorState,
         message: StreamMessage,
     ) -> Result<(), NtfyError> {
+        // Queued events carry the old reader's token across a reconnect.
+        match &message {
+            StreamMessage::Closed { reader, .. } | StreamMessage::Line { reader, .. }
+                if reader.is_cancelled() =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
         match message {
             StreamMessage::Closed {
+                reader: _,
                 relationship,
                 detail,
             } => {
                 self.fail_stream(state, relationship, PacingClock::now(), detail)
                     .await
             }
-            StreamMessage::Line { relationship, line } => {
+            StreamMessage::Line {
+                relationship, line, ..
+            } => {
                 let clock = PacingClock::now();
                 let now = clock.mono;
                 let line = match line {
@@ -954,7 +991,6 @@ impl NtfyTransport {
                 if state.scheduler.state(&relationship) != Some(SubscriptionState::Streaming) {
                     return Ok(());
                 }
-                state.scheduler.note_activity(relationship, now);
                 let Some(topic) = self.config.topic_for(&relationship) else {
                     return Ok(());
                 };
@@ -970,10 +1006,11 @@ impl NtfyTransport {
                     subscribe_wall,
                     self.config.replay_cached,
                 );
-                if !state.scheduler.is_announced(&relationship)
-                    && !line.is_empty()
-                    && !matches!(&parsed, Some(Err(_)))
-                {
+                let valid = !line.is_empty() && !matches!(&parsed, Some(Err(_)));
+                if valid {
+                    state.scheduler.note_activity(relationship, now);
+                }
+                if !state.scheduler.is_announced(&relationship) && valid {
                     state.scheduler.note_announced(relationship, now);
                     self.emit(NtfyEvent::Subscribed {
                         relationship,
@@ -1009,6 +1046,7 @@ impl NtfyTransport {
         }
         let now = PacingClock::now();
         state.scheduler.reset_idle_backoff(now);
+        state.dns_retry = None;
         if reconnect_streams {
             let active: Vec<RelationshipId> = self
                 .config
@@ -1022,6 +1060,7 @@ impl NtfyTransport {
                 .collect();
             for relationship in active {
                 state.stop_reader(&relationship);
+                self.emit(NtfyEvent::StreamDown { relationship }).await?;
                 state.scheduler.set_failures(&relationship, 0);
                 state
                     .scheduler
@@ -1071,6 +1110,7 @@ impl NtfyTransport {
             .scheduler
             .schedule_reconnect(relationship, now, reconnect_delay(failures))?;
         let error = NtfyError::Stream(detail);
+        self.emit(NtfyEvent::StreamDown { relationship }).await?;
         self.report_with_retry(Some(relationship), &error, state)
             .await
     }
@@ -1088,8 +1128,8 @@ impl NtfyTransport {
         // it must neither spend a rolling budget operation nor escalate this
         // relationship's backoff: the next attempt gets the ordinary host
         // interval instead.
-        match self.preflight_resolve(NtfyOperation::Subscribe).await {
-            Ok(()) => {}
+        let client = match self.preflight_resolve(NtfyOperation::Subscribe).await {
+            Ok(client) => client,
             Err(error @ NtfyError::Cancelled) => return Err(error),
             Err(error) => {
                 state.stop_reader(&relationship);
@@ -1102,7 +1142,7 @@ impl NtfyTransport {
                     .report_with_retry(Some(relationship), &error, state)
                     .await;
             }
-        }
+        };
         let reservation = match self
             .reserve_operation(
                 &mut state.gate,
@@ -1136,15 +1176,13 @@ impl NtfyTransport {
         };
         state.last = Some(NtfyOperation::Subscribe);
         let subscribe_wall = SystemTime::now();
-        let response = match subscribe(&self.client, &self.config, relationship, &self.cancel).await
-        {
+        let result = subscribe(&client, &self.config, relationship, &self.cancel).await;
+        self.settle_operation(state, reservation, result.as_ref().err())
+            .await?;
+        let response = match result {
             Ok(response) => response,
             Err(error @ NtfyError::Cancelled) => return Err(error),
             Err(error) => {
-                if error.sent_nothing() {
-                    state.budget.refund(reservation);
-                    self.persist_pacing(&state.gate, &state.budget)?;
-                }
                 let failures = state.scheduler.bump_failures(&relationship);
                 state.stop_reader(&relationship);
                 state.scheduler.schedule_reconnect(
@@ -1153,14 +1191,6 @@ impl NtfyTransport {
                     reconnect_delay(failures),
                 )?;
                 // Retry-After is host-level: it applies to every relationship.
-                if let Some(delay) = required_retry_after(&error) {
-                    self.defer_pacing(
-                        &mut state.gate,
-                        &mut state.budget,
-                        delay,
-                        error.to_string(),
-                    )?;
-                }
                 return self
                     .report_with_retry(Some(relationship), &error, state)
                     .await;
@@ -1185,6 +1215,7 @@ impl NtfyTransport {
             Err(error) => {
                 self.report(Some(command.relationship), &error).await?;
                 self.emit(NtfyEvent::PublishFailed {
+                    sent_nothing: true,
                     relationship: command.relationship,
                     kind: command.payload.kind(),
                     request_id: command.payload.request_id(),
@@ -1212,25 +1243,22 @@ impl NtfyTransport {
         if self.discard_superseded(&command).await? {
             return Ok(());
         }
-        let Some(payload) = self.admitted_payload(&command).await? else {
+        if self.admitted_payload(&command).await?.is_none() {
             return Ok(());
-        };
-        // A name that cannot be resolved makes the POST impossible, so the
-        // command is failed here rather than after spending a budget operation.
-        if let Err(error) = self.preflight_resolve(NtfyOperation::Publish).await {
-            if matches!(error, NtfyError::Cancelled) {
-                return Err(error);
-            }
-            self.report(Some(relationship), &error).await?;
-            return self
-                .emit(NtfyEvent::PublishFailed {
-                    relationship,
-                    kind: payload.kind(),
-                    request_id: payload.request_id(),
-                    detail: error.to_string(),
-                })
-                .await;
         }
+        let client = match self.preflight_resolve(NtfyOperation::Publish).await {
+            Ok(client) => client,
+            Err(error @ NtfyError::Cancelled) => return Err(error),
+            Err(error) => {
+                // Retry the same signed command; do not re-sign or escalate.
+                state.pending.push_front(command);
+                state.dns_retry = Some(PacingDeadline::after(
+                    PacingClock::now(),
+                    MIN_HOST_INTERVAL,
+                )?);
+                return self.report(Some(relationship), &error).await;
+            }
+        };
         // DNS may have yielded to a newer request or consumed the offer margin.
         if self.discard_superseded(&command).await? {
             return Ok(());
@@ -1254,6 +1282,7 @@ impl NtfyTransport {
             ) => {
                 return self
                     .emit(NtfyEvent::PublishFailed {
+                        sent_nothing: true,
                         relationship,
                         kind: payload.kind(),
                         request_id: payload.request_id(),
@@ -1264,25 +1293,23 @@ impl NtfyTransport {
             Err(error) => return Err(error),
         };
         state.last = Some(NtfyOperation::Publish);
-        // Durable pacing storage can block too. Re-select after that boundary;
-        // a reservation is never refunded, even if revocation now prevents HTTP.
-        if self.discard_superseded(&command).await? {
-            return Ok(());
-        }
-        let Some(payload) = self.admitted_payload(&command).await? else {
+        let admitted = if self.discard_superseded(&command).await? {
+            None
+        } else {
+            self.admitted_payload(&command).await?
+        };
+        let Some(payload) = admitted else {
+            state.budget.refund(reservation);
+            self.persist_pacing(&state.gate, &state.budget)?;
             return Ok(());
         };
-        match publish_with_fallback(&command, payload, &self.cancel, |payload| {
-            publish(
-                &self.client,
-                &self.config,
-                relationship,
-                &self.cancel,
-                payload,
-            )
+        let result = publish_with_fallback(&command, payload, &self.cancel, |payload| {
+            publish(&client, &self.config, relationship, &self.cancel, payload)
         })
-        .await
-        {
+        .await;
+        self.settle_operation(state, reservation, result.as_ref().err())
+            .await?;
+        match result {
             Ok(()) => {
                 self.emit(NtfyEvent::Published {
                     relationship,
@@ -1293,26 +1320,9 @@ impl NtfyTransport {
             }
             Err(error @ NtfyError::Cancelled) => Err(error),
             Err(error) => {
-                if error.sent_nothing() {
-                    // Nothing reached the server, so nothing was spent there.
-                    state.budget.refund(reservation);
-                    self.persist_pacing(&state.gate, &state.budget)?;
-                }
-                if let Some(delay) = required_retry_after(&error) {
-                    self.defer_pacing(
-                        &mut state.gate,
-                        &mut state.budget,
-                        delay,
-                        error.to_string(),
-                    )?;
-                    self.report_with_retry(Some(relationship), &error, state)
-                        .await?;
-                } else {
-                    self.report(Some(relationship), &error).await?;
-                }
-                // Deliberately consume the failed command. A daemon may
-                // explicitly build a fresh record later; no retry loop.
+                self.report(Some(relationship), &error).await?;
                 self.emit(NtfyEvent::PublishFailed {
+                    sent_nothing: error.sent_nothing(),
                     relationship,
                     kind: payload.kind(),
                     request_id: payload.request_id(),
@@ -1333,6 +1343,14 @@ impl NtfyTransport {
         let wake = match (deadline, idle) {
             (Some(deadline), Some(idle)) => Some(deadline.min(idle)),
             (deadline, idle) => deadline.or(idle),
+        };
+        let wake = if state.pending.is_empty() {
+            wake
+        } else {
+            Some(
+                wake.unwrap_or(Instant::now() + MIN_HOST_INTERVAL)
+                    .min(Instant::now() + MIN_HOST_INTERVAL),
+            )
         };
         let can_queue = state.pending.len() < state.capacity && !state.commands_closed;
         tokio::select! {
@@ -1371,24 +1389,66 @@ impl NtfyTransport {
     /// resolve, and a configuration without an injected resolver keeps the
     /// request path as its only resolution. The resolver bounds its own time;
     /// cancellation still wins over waiting for an answer.
-    async fn preflight_resolve(&self, operation: NtfyOperation) -> Result<(), NtfyError> {
+    async fn preflight_resolve(
+        &self,
+        operation: NtfyOperation,
+    ) -> Result<reqwest::Client, NtfyError> {
         let Some(resolver) = self.config.resolver() else {
-            return Ok(());
+            return Ok(self.client.clone());
         };
         let Some(host) = self.config.base_host() else {
-            return Ok(());
+            return Ok(self.client.clone());
         };
         if host.parse::<std::net::IpAddr>().is_ok() {
-            return Ok(());
+            return Ok(self.client.clone());
         }
         let resolved = tokio::select! {
             _ = self.cancel.cancelled() => return Err(NtfyError::Cancelled),
             result = resolver.resolve_once(host) => result,
         };
-        resolved.map_err(|detail| NtfyError::Http {
+        let addresses = resolved.map_err(|detail| NtfyError::Http {
             operation,
             detail: format!("preflight resolve of {host}: {detail}"),
-        })
+        })?;
+        crate::transport::build_resolved_client(&self.config, &addresses)
+    }
+
+    async fn announce_host_block(&self, gate: &HostGate) -> Result<(), NtfyError> {
+        if let Some(detail) = &self.pacing_reason
+            && let Some(not_before_unix_ms) = gate.not_before_unix_ms(PacingClock::now())?
+        {
+            self.emit(NtfyEvent::Blocked {
+                relationship: None,
+                detail: detail.clone(),
+                not_before_unix_ms,
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    // A reservation may still be refunded. Announce exhaustion once the
+    // operation is known to count, before announcing any resulting success.
+    async fn settle_operation(
+        &mut self,
+        state: &mut ActorState,
+        reservation: Reservation,
+        error: Option<&NtfyError>,
+    ) -> Result<(), NtfyError> {
+        if error.is_some_and(NtfyError::sent_nothing) {
+            state.budget.refund(reservation);
+            return self.persist_pacing(&state.gate, &state.budget);
+        }
+        if let Some(delay) = state.budget.recovery_delay(PacingClock::now()) {
+            let reason = NtfyError::DailyBudgetExhausted(state.budget.maximum()).to_string();
+            self.defer_pacing(&mut state.gate, &mut state.budget, delay, reason)?;
+        }
+        if let Some(error) = error
+            && let Some(delay) = required_retry_after(error)
+        {
+            self.defer_pacing(&mut state.gate, &mut state.budget, delay, error.to_string())?;
+        }
+        self.announce_host_block(&state.gate).await
     }
 
     async fn reserve_operation(
@@ -1404,33 +1464,33 @@ impl NtfyTransport {
                 gate.note_start(now)?;
                 self.pacing_reason = None;
                 self.persist_pacing(gate, budget)?;
+                // Slow durable writes must not eat into the next HTTP interval.
+                gate.note_start(PacingClock::now())?;
                 Ok(reservation)
             }
             Err(BudgetRefusal::Exhausted) => {
                 let error = NtfyError::DailyBudgetExhausted(budget.maximum());
                 let retry_after = budget.recovery_delay(now).unwrap_or(OPERATION_WINDOW);
                 self.defer_pacing(gate, budget, retry_after, error.to_string())?;
-                let effective_wait = gate.remaining(PacingClock::now())?;
-                self.emit(NtfyEvent::Error {
-                    relationship,
-                    operation,
-                    detail: error.to_string(),
-                    retry_after: Some(effective_wait),
-                })
-                .await?;
+                self.announce_host_block(gate).await?;
                 Err(error)
             }
             Err(BudgetRefusal::Share { retry_after }) => {
                 // Relationship-scoped: neither the host gate nor the durable
                 // snapshot changes, so other relationships keep their rhythm.
                 let error = NtfyError::BudgetShareExhausted { retry_after };
-                self.emit(NtfyEvent::Error {
-                    relationship,
-                    operation,
-                    detail: error.to_string(),
-                    retry_after: Some(retry_after.max(MIN_HOST_INTERVAL)),
-                })
-                .await?;
+                if operation == NtfyOperation::Publish {
+                    let mut share = HostGate::default();
+                    share.defer(now, retry_after.max(MIN_HOST_INTERVAL))?;
+                    if let Some(not_before_unix_ms) = share.not_before_unix_ms(now)? {
+                        self.emit(NtfyEvent::Blocked {
+                            relationship,
+                            detail: error.to_string(),
+                            not_before_unix_ms,
+                        })
+                        .await?;
+                    }
+                }
                 Err(error)
             }
         }
@@ -1472,6 +1532,7 @@ impl NtfyTransport {
         };
         let snapshot = PacingSnapshot {
             operation_starts_unix_ms: budget.starts_unix_ms(now),
+            attribution: budget.attribution(now),
             not_before_unix_ms: gate.not_before_unix_ms(now)?,
             reason: self.pacing_reason.clone(),
             ..PacingSnapshot::empty()
@@ -1506,24 +1567,26 @@ impl NtfyTransport {
                     .validate(self.config.operation_budget)
                     .map_err(NtfyError::PacingState)?;
                 let now = PacingClock::now();
-                budget.restore(&snapshot.operation_starts_unix_ms, now);
+                budget.restore_attributed(
+                    &snapshot.operation_starts_unix_ms,
+                    &snapshot.attribution,
+                    now,
+                );
                 *self.usage.lock().expect("usage lock poisoned") = budget.usage(now);
                 gate.restore(snapshot.not_before_unix_ms, now)?;
                 self.pacing_reason = snapshot.reason;
-                let remaining = gate.remaining(now)?;
-                if !remaining.is_zero() {
-                    if let Some(reason) = &self.pacing_reason {
-                        self.emit(NtfyEvent::Error {
-                            relationship: None,
-                            operation: NtfyOperation::Subscribe,
-                            detail: reason.clone(),
-                            retry_after: Some(remaining),
-                        })
-                        .await?;
-                    }
-                } else {
+                if let Some(delay) = budget.recovery_delay(now)
+                    && delay > gate.remaining(now)?
+                {
+                    gate.defer(now, delay)?;
+                    self.pacing_reason.get_or_insert_with(|| {
+                        NtfyError::DailyBudgetExhausted(budget.maximum()).to_string()
+                    });
+                }
+                if gate.remaining(now)?.is_zero() {
                     self.pacing_reason = None;
                 }
+                self.announce_host_block(gate).await?;
             }
         }
         Ok(())

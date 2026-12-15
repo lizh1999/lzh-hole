@@ -129,6 +129,11 @@ pub struct PeerPublic {
     /// Mapping verdict bits last advertised; `None` before the first look.
     advertised_mapping: Option<u8>,
     advertised_offer: bool,
+    last_urgent_offer_ms: Option<u64>,
+    // Independent of expiring hints: a lease renewal isn't a new path.
+    peer_endpoints: Vec<Endpoint>,
+    pending_reply: Option<RequestId>,
+    last_offer_reply_ms: Option<u64>,
     /// A changed, known verdict and when it was first seen.
     mapping_candidate: Option<(u8, u64)>,
     last_request_started_ms: Option<u64>,
@@ -161,6 +166,10 @@ impl PeerPublic {
             advertised_endpoints: Vec::new(),
             advertised_mapping: None,
             advertised_offer: false,
+            last_urgent_offer_ms: None,
+            peer_endpoints: Vec::new(),
+            pending_reply: None,
+            last_offer_reply_ms: None,
             mapping_candidate: None,
             last_request_started_ms: None,
             refresh_wanted: false,
@@ -354,7 +363,13 @@ impl PeerPublic {
         }
 
         let offer = flags & FLAG_PUNCH_OFFER != 0;
-        if offer && !self.advertised_offer {
+        if offer
+            && !self.advertised_offer
+            && self
+                .last_urgent_offer_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= REQUEST_REFRESH_MS)
+        {
+            self.last_urgent_offer_ms = Some(now_ms);
             urgent = true;
             reason = Some(RefreshReason::PunchOffer);
         }
@@ -450,17 +465,33 @@ impl PeerPublic {
         None
     }
 
-    /// Whether a reply may be queued now. A punch window bypasses the pacing,
-    /// since its offer is only useful while that window is open.
-    pub fn reply_allowed(&self, now_ms: u64, punch_window_open: bool) -> bool {
-        punch_window_open
-            || self
+    /// One pending reply per relationship. A usable offer can bypass the
+    /// ordinary interval at most once per refresh period.
+    pub fn reply_allowed(&self, now_ms: u64, usable_offer: bool) -> bool {
+        self.pending_reply.is_none()
+            && (self
                 .last_reply_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= REPLY_MIN_INTERVAL_MS)
+                || (usable_offer
+                    && self
+                        .last_offer_reply_ms
+                        .is_none_or(|last| now_ms.saturating_sub(last) >= REQUEST_REFRESH_MS)))
     }
 
-    pub fn reply_queued(&mut self, now_ms: u64) {
-        self.last_reply_ms = Some(now_ms);
+    pub fn reply_queued(&mut self, id: RequestId, now_ms: u64, usable_offer: bool) {
+        self.pending_reply = Some(id);
+        if usable_offer {
+            self.last_offer_reply_ms = Some(now_ms);
+        }
+    }
+
+    pub fn reply_finished(&mut self, id: RequestId, sent_at_ms: Option<u64>) {
+        if self.pending_reply == Some(id) {
+            self.pending_reply = None;
+            if let Some(now) = sent_at_ms {
+                self.last_reply_ms = Some(now);
+            }
+        }
     }
 
     pub fn request_due(&self, now_ms: u64) -> bool {
@@ -511,6 +542,8 @@ impl PeerPublic {
     /// Returns any in-flight request ID from before the transition to cancel.
     pub fn reset_for_network_change(&mut self, now_ms: u64) -> Option<RequestId> {
         self.advertised_endpoints.clear();
+        self.last_urgent_offer_ms = None;
+        self.advertised_offer = false;
         self.advertised_mapping = None;
         self.mapping_candidate = None;
         self.refresh_wanted = false;
@@ -525,7 +558,15 @@ impl PeerPublic {
     /// When a verified peer record brings updated candidates while this
     /// relationship is still down, pull a long 45m..4h refresh timer down to the
     /// standard 10m refresh floor so both sides converge without stalling.
-    pub fn accelerate_on_peer_update(&mut self, now_ms: u64) {
+    pub fn observe_peer_targets(&mut self, targets: &[Endpoint], now_ms: u64, healthy: bool) {
+        if targets.iter().all(|ip| self.peer_endpoints.contains(ip)) {
+            return;
+        }
+        // Remember bounded verified targets before processing a matching reply.
+        self.peer_endpoints = targets.to_vec();
+        if healthy {
+            return;
+        }
         if self.pending_request.is_none() && self.request_failures == 0 {
             let floor = self.paced_refresh_at(now_ms);
             self.next_request_ms = self.next_request_ms.min(floor);

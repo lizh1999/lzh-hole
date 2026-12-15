@@ -187,6 +187,12 @@ impl Daemon {
             let Some(peer) = self.peers.get_mut(&id) else {
                 continue;
             };
+            if peer.ntfy.subscribed {
+                peer.ntfy.subscribed = false;
+                peer.ntfy.status = peer
+                    .ntfy
+                    .degraded("network changed; resubscribing".to_owned());
+            }
             if let Some(stale) = peer.public.reset_for_network_change(monotonic) {
                 peer.exchange.cancel_request(stale);
                 if let Some(handle) = &self.ntfy_handle {

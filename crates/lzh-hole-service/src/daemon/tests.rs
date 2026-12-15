@@ -1,7 +1,7 @@
 use lzh_hole_control::{ComponentState, ControlResponse, DaemonState};
 use lzh_hole_discovery::candidate::CandidateSource;
 use lzh_hole_discovery::record::{ContactRecord, MAX_LIFETIME_MS, RecordCandidate};
-use lzh_hole_discovery::{Delivery, MessageKind};
+use lzh_hole_discovery::{Delivery, MessageKind, NtfyOperation};
 use lzh_hole_protocol::engine::{CandidatePolicy, EngineConfig};
 use lzh_hole_protocol::handshake::HandshakeConfig;
 use lzh_hole_protocol::mesh::PeerSet;
@@ -207,6 +207,7 @@ async fn discarded_publications_clear_only_the_matching_current_request() {
                 relationship,
                 kind,
                 request_id: id,
+                sent_nothing: true,
                 detail: "obsolete queued publication".to_owned(),
             })
             .await;
@@ -217,6 +218,7 @@ async fn discarded_publications_clear_only_the_matching_current_request() {
             relationship,
             kind: MessageKind::Request,
             request_id: new,
+            sent_nothing: true,
             detail: "discarded before POST".to_owned(),
         })
         .await;
@@ -563,15 +565,50 @@ async fn resubscribe_preserves_pending_request_and_retry_schedule() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn stream_diagnostics_and_success_do_not_clear_a_host_block() {
+    let (_temp, mut daemon) = offline_daemon();
+    let rel = only(&daemon);
+    let deadline = now_unix_ms() + 60_000;
+    daemon
+        .handle_ntfy(NtfyEvent::Blocked {
+            relationship: None,
+            detail: "host budget".into(),
+            not_before_unix_ms: deadline,
+        })
+        .await;
+    daemon
+        .handle_ntfy(NtfyEvent::Subscribed {
+            relationship: rel,
+            cached_replay: false,
+        })
+        .await;
+    daemon
+        .handle_ntfy(NtfyEvent::Error {
+            relationship: Some(rel),
+            operation: NtfyOperation::Subscribe,
+            detail: "malformed line".into(),
+            retry_after: None,
+        })
+        .await;
+    let ntfy = &peer_of(&daemon).ntfy;
+    assert!(ntfy.subscribed);
+    assert_eq!(ntfy.block.as_ref().unwrap().not_before_unix_ms, deadline);
+    daemon
+        .handle_ntfy(NtfyEvent::StreamDown { relationship: rel })
+        .await;
+    assert!(!peer_of(&daemon).ntfy.subscribed);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn budget_block_remains_visible_after_idle_and_publish_failure() {
     let (_temp, mut daemon) = offline_daemon();
     let rel = only(&daemon);
     daemon
-        .handle_ntfy(NtfyEvent::Error {
+        .handle_ntfy(NtfyEvent::Blocked {
             relationship: None,
-            operation: NtfyOperation::Subscribe,
+
             detail: "ntfy rolling 24 hour operation budget of 128 exhausted".to_owned(),
-            retry_after: Some(Duration::from_secs(10_000)),
+            not_before_unix_ms: now_unix_ms() + 10_000_000,
         })
         .await;
     let deadline = peer_of(&daemon)
@@ -597,6 +634,7 @@ async fn budget_block_remains_visible_after_idle_and_publish_failure() {
             relationship: rel,
             kind: MessageKind::Reply,
             request_id: RequestId::from_hex("09090909090909090909090909090909").unwrap(),
+            sent_nothing: true,
             detail: "discarded while blocked".to_owned(),
         })
         .await;
@@ -670,11 +708,11 @@ async fn received_echo_reject_and_verified_payload_preserve_the_active_block() {
     let (_temp, mut daemon) = offline_daemon();
     let rel = only(&daemon);
     daemon
-        .handle_ntfy(NtfyEvent::Error {
+        .handle_ntfy(NtfyEvent::Blocked {
             relationship: None,
-            operation: NtfyOperation::Subscribe,
+
             detail: "ntfy rolling 24 hour operation budget of 128 exhausted".to_owned(),
-            retry_after: Some(Duration::from_secs(10_000)),
+            not_before_unix_ms: now_unix_ms() + 10_000_000,
         })
         .await;
     let deadline = peer_of(&daemon)
@@ -1436,8 +1474,5 @@ async fn a_second_live_request_within_five_minutes_gets_no_reply() {
         .detail
         .clone()
         .unwrap_or_default();
-    assert!(
-        detail.contains("replied less than 5 minutes ago"),
-        "{detail}"
-    );
+    assert!(detail.contains("reply pending or paced"), "{detail}");
 }

@@ -196,7 +196,13 @@ impl Daemon {
             .count();
         let state = if total == 0 {
             ComponentState::NotConfigured
-        } else if subscribed == total && blocked == 0 {
+        } else if subscribed == total
+            && blocked == 0
+            && self
+                .peers
+                .values()
+                .all(|peer| peer.ntfy.status.state == ComponentState::Healthy)
+        {
             ComponentState::Healthy
         } else if subscribed == 0 {
             ComponentState::Failed

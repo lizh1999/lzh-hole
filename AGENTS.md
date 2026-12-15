@@ -69,7 +69,10 @@ SSH 仅可用于部署、配对、启动和事后取证；运行时发现、候�
 - 私密目录 0700、文件 0600；秘密不得进入 argv、环境变量、日志、工具输出或交付附件。
 - 联系记录 sequence 必须构造/发布前 durable 预留；同一 key 单 writer，重启不得倒退或复用。
 - 一个 host 只有一个 ntfy actor，订阅全部关系的 topic，共用同一个 30 秒 host 间隔和同一个 24 小时
-  操作预算；关系数量不得提高操作速率，不得换 key/IP/topic 绕限流，不得删除 `ntfy-pacing.json`。
+  操作预算；关系数量不得提高操作速率，不得换 key/IP/topic 绕限流。
+- `ntfy-pacing.json` 默认不得删除；仅在用户逐次明确授权时允许删除，且删除前必须先在 state 目录内
+  留一份 0600 备份。删除只在 daemon 停止时生效：运行中删文件不改变内存里的预算，下一次落盘会把它
+  重建。删除 state 目录本身仍然禁止（身份、PSK、durable seq 不可恢复）。
 - topic 只能由 relationship_id 推导（`lzh-hole-v1-<32 位小写 hex>`），配置里不得出现 topic 字段。
 - 每条关系一份 PSK、session、replay window、durable sequence 和 peer 高水位；PSK 不得跨关系复用，
   peer key 与 peer VIP 各只能被一条关系占用，self VIP 在所有关系中必须一致。

@@ -180,7 +180,11 @@ impl NtfyConfig {
 
     /// The injected resolver, when this configuration has one.
     pub(crate) fn resolver(&self) -> Option<&NtfyResolver> {
-        self.resolver.as_ref()
+        if self.resolve_addr.is_some() {
+            None
+        } else {
+            self.resolver.as_ref()
+        }
     }
 
     /// Resolve the existing HTTPS hostname to one public IPv4 without changing
@@ -277,20 +281,19 @@ impl NtfyResolver {
         Self(Arc::new(resolver))
     }
 
-    /// Resolve one hostname once, outside any HTTP request.
-    ///
-    /// The answer is deliberately not filtered here: this only answers whether
-    /// the name can be resolved at all, and the address policy that decides
-    /// what may be connected to still belongs to the request path.
-    pub(crate) async fn resolve_once(&self, host: &str) -> Result<(), String> {
+    /// Resolve and validate the exact addresses used by this HTTP attempt.
+    pub(crate) async fn resolve_once(&self, host: &str) -> Result<Vec<SocketAddr>, String> {
+        use reqwest::dns::Resolve;
         let name: reqwest::dns::Name = host
             .parse()
             .map_err(|_| format!("{host:?} is not a resolvable DNS name"))?;
-        self.0
-            .resolve(name)
-            .await
-            .map(|_| ())
-            .map_err(|error| describe_error(error.as_ref()))
+        GuardedResolver {
+            inner: self.0.clone(),
+        }
+        .resolve(name)
+        .await
+        .map(|addrs| addrs.collect())
+        .map_err(|error| describe_error(error.as_ref()))
     }
 }
 
@@ -408,6 +411,13 @@ fn truncate_detail(mut detail: String) -> String {
 
 /// Build the single HTTPS client used by one serialized transport actor.
 pub(crate) fn build_client(config: &NtfyConfig) -> Result<reqwest::Client, NtfyError> {
+    build_resolved_client(config, &[])
+}
+
+pub(crate) fn build_resolved_client(
+    config: &NtfyConfig,
+    addresses: &[SocketAddr],
+) -> Result<reqwest::Client, NtfyError> {
     let mut client = reqwest::Client::builder()
         .connect_timeout(CONNECT_AND_HEADERS_TIMEOUT)
         // Redirects would be extra host operations outside the serialized gate.
@@ -416,7 +426,12 @@ pub(crate) fn build_client(config: &NtfyConfig) -> Result<reqwest::Client, NtfyE
         // A system proxy would turn one host operation into an operation of a
         // host we never chose, over a path we never verified.
         .no_proxy();
-    if let Some(resolver) = &config.resolver {
+    if !addresses.is_empty() {
+        let host = config
+            .base_host()
+            .ok_or_else(|| NtfyError::Config("missing host".to_owned()))?;
+        client = client.resolve_to_addrs(host, addresses);
+    } else if let Some(resolver) = config.resolver() {
         client = client.dns_resolver(Arc::new(GuardedResolver {
             inner: resolver.0.clone(),
         }));
@@ -434,7 +449,7 @@ pub(crate) fn build_client(config: &NtfyConfig) -> Result<reqwest::Client, NtfyE
 }
 
 /// Which serialized host operation produced a diagnostic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NtfyOperation {
     /// A new streaming subscription, including a reconnect.
     Subscribe,
@@ -454,6 +469,15 @@ impl fmt::Display for NtfyOperation {
 /// Events emitted by the independent transport task.
 #[derive(Debug, Clone)]
 pub enum NtfyEvent {
+    /// Authoritative host or publish-share boundary; not a stream failure.
+    Blocked {
+        relationship: Option<RelationshipId>,
+        detail: String,
+        not_before_unix_ms: u64,
+    },
+    StreamDown {
+        relationship: RelationshipId,
+    },
     /// The NDJSON stream of one relationship delivered its first usable line.
     Subscribed {
         /// Relationship whose topic is now streaming.
@@ -490,6 +514,8 @@ pub enum NtfyEvent {
         kind: MessageKind,
         /// Signed request/reply ID.
         request_id: RequestId,
+        /// True only when no POST could have reached the server.
+        sent_nothing: bool,
         /// Safe reason, including disconnect, expiry or an HTTP failure.
         detail: String,
     },
@@ -644,7 +670,12 @@ impl NtfyError {
     /// its reserved budget operation may be returned. A timeout, a status or
     /// anything after the connection was established never qualifies.
     pub(crate) fn sent_nothing(&self) -> bool {
-        matches!(self, NtfyError::Connect { .. })
+        matches!(
+            self,
+            NtfyError::Connect { .. }
+                | NtfyError::PublishExpired { .. }
+                | NtfyError::PublishOfferUnavailable { .. }
+        )
     }
 }
 /// Non-async enqueue failure, suitable for a UDP-owning daemon loop.

@@ -24,8 +24,8 @@ use lzh_hole_discovery::stun::{TRANSACTION_ID_LEN, looks_like_stun};
 use lzh_hole_discovery::{
     CandidateScope, DiscoveryUpdate, GatewayDnsConfig, GatewayDnsResolver, LanAdvertisement,
     LanDiscovery, LanObservation, LanScope, NtfyConfig as NtfyTransportConfig, NtfyError,
-    NtfyEvent, NtfyHandle, NtfyOperation, NtfyPacingLoad, NtfyPacingStore, NtfyResolver,
-    NtfyTransport, PayloadError, PublicDiscovery, RequestId, SignedPayload, topic_for_relationship,
+    NtfyEvent, NtfyHandle, NtfyPacingLoad, NtfyPacingStore, NtfyResolver, NtfyTransport,
+    PayloadError, PublicDiscovery, RequestId, SignedPayload, topic_for_relationship,
 };
 use lzh_hole_net::interface::{
     InterfaceInfo, InterfacePrefixes, enumerate_interface_prefixes, has_scoped_direct_route_from,
@@ -193,7 +193,11 @@ struct FileNtfyPacingStore {
 
 impl NtfyPacingStore for FileNtfyPacingStore {
     fn load(&mut self) -> Result<NtfyPacingLoad, String> {
-        if self.path.exists() {
+        if match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.to_string()),
+        } {
             return read_private_bytes(&self.path, 64 * 1024)
                 .map(NtfyPacingLoad::Snapshot)
                 .map_err(|error| error.to_string());
@@ -280,7 +284,13 @@ async fn run_async(
             NTFY_CHANNEL_CAPACITY,
             Box::new(pacing),
         )?;
-        let task = tokio::spawn(transport.run());
+        let task = tokio::spawn(async move {
+            let result = transport.run().await;
+            if let Err(error) = &result {
+                log::error!("ntfy actor stopped: {error}");
+            }
+            result
+        });
         (Some(events), Some(handle), Some(task))
     } else {
         (None, None, None)

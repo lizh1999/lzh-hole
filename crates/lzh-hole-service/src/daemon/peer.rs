@@ -118,31 +118,19 @@ impl PeerNtfy {
         }
     }
 
-    /// Record a server-supplied Retry-After without ever moving the boundary
-    /// earlier than one already persisted.
-    pub fn note_retry_after(&mut self, latest: String, delay: std::time::Duration) {
-        if delay.is_zero() {
+    pub fn note_block(&mut self, detail: String, not_before_unix_ms: u64) {
+        if not_before_unix_ms <= now_unix_ms()
+            || self
+                .block
+                .as_ref()
+                .is_some_and(|old| old.not_before_unix_ms >= not_before_unix_ms)
+        {
             return;
         }
-        let now = now_unix_ms();
-        let delay_ms = delay.as_millis().min(u64::MAX as u128) as u64;
-        let proposed = now.saturating_add(delay_ms);
-        let previous = self
-            .block
-            .as_ref()
-            .filter(|block| block.not_before_unix_ms > now);
-        let not_before_unix_ms = previous
-            .map(|block| block.not_before_unix_ms.max(proposed))
-            .unwrap_or(proposed);
-        let detail = previous.map(|block| block.detail.clone()).unwrap_or(latest);
         self.block = Some(NtfyBlock {
             detail,
             not_before_unix_ms,
         });
-    }
-
-    pub fn clear_block(&mut self) {
-        self.block = None;
     }
 }
 

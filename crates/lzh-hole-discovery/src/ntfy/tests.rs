@@ -357,7 +357,7 @@ impl NtfyPacingStore for RevokingPacingStore {
 }
 
 #[tokio::test]
-async fn revocation_during_durable_pacing_prevents_post_but_never_refunds_host_budget() {
+async fn revocation_during_durable_pacing_prevents_post_and_refunds_host_budget() {
     let shared = Arc::new(Mutex::new(None));
     let payload = signed();
     let store = RevokingPacingStore {
@@ -377,7 +377,7 @@ async fn revocation_during_durable_pacing_prevents_post_but_never_refunds_host_b
         .await
         .unwrap();
     assert!(state.pending.is_empty());
-    assert_eq!(reserved_operations(&state), 1);
+    assert_eq!(reserved_operations(&state), 0);
     assert!(state.gate.remaining(PacingClock::now()).unwrap() > Duration::from_secs(29));
     assert!(matches!(
         events.try_recv().unwrap(),
@@ -659,6 +659,45 @@ fn test_config() -> NtfyConfig {
 }
 
 #[tokio::test]
+async fn stale_reader_cannot_announce_or_close_a_new_stream() {
+    let rel = relationship(1);
+    let (mut actor, _handle, mut events) = NtfyTransport::channel(single_config(rel), 4).unwrap();
+    let mut state = ActorState::new(&actor.config, 4, PacingClock::now());
+    let reader = CancellationToken::new();
+    state.readers.insert(rel, reader.clone());
+    state.stop_reader(&rel);
+    state.scheduler.note_subscribed(rel, Instant::now());
+    actor
+        .handle_stream_message(
+            &mut state,
+            StreamMessage::Line {
+                reader: reader.clone(),
+                relationship: rel,
+                line: Ok(r#"{"event":"open"}"#.into()),
+            },
+        )
+        .await
+        .unwrap();
+    actor
+        .handle_stream_message(
+            &mut state,
+            StreamMessage::Closed {
+                reader,
+                relationship: rel,
+                detail: "old".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(events.try_recv().is_err());
+    assert_eq!(
+        state.scheduler.state(&rel),
+        Some(SubscriptionState::Streaming)
+    );
+    assert!(!state.scheduler.is_announced(&rel));
+}
+
+#[tokio::test]
 async fn disconnect_preserves_pending_payload_for_explicit_failure_handling() {
     let relationship = relationship(1);
     let (mut transport, handle, _events) =
@@ -682,6 +721,7 @@ async fn disconnect_preserves_pending_payload_for_explicit_failure_handling() {
     let (lines_tx, mut lines_rx) = mpsc::channel::<StreamMessage>(4);
     lines_tx
         .send(StreamMessage::Closed {
+            reader: CancellationToken::new(),
             relationship,
             detail: "server closed NDJSON stream".to_owned(),
         })
@@ -764,6 +804,45 @@ async fn response_headers_alone_do_not_enable_publishing() {
 }
 
 #[tokio::test]
+async fn last_slot_only_blocks_the_host_when_the_operation_counts() {
+    let (mut actor, _, mut events) = NtfyTransport::channel(multi_config(2), 4).unwrap();
+    let mut state = ActorState::new(&actor.config, 4, PacingClock::now());
+    state.budget = OperationBudget::new(1);
+    for refund in [true, false] {
+        let reservation = actor
+            .reserve_operation(
+                &mut state.gate,
+                &mut state.budget,
+                NtfyOperation::Subscribe,
+                Some(relationship(1)),
+            )
+            .await
+            .unwrap();
+        let error = NtfyError::Connect {
+            operation: NtfyOperation::Subscribe,
+            detail: "offline".to_owned(),
+        };
+        actor
+            .settle_operation(&mut state, reservation, refund.then_some(&error))
+            .await
+            .unwrap();
+        if refund {
+            assert!(events.try_recv().is_err());
+            assert_eq!(reserved_operations(&state), 0);
+            state.gate = HostGate::default();
+        } else {
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                NtfyEvent::Blocked {
+                    relationship: None,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
     let relationship = relationship(1);
     let (mut transport, handle, mut events) =
@@ -787,6 +866,7 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
     let (lines_tx, mut lines_rx) = mpsc::channel::<StreamMessage>(4);
     lines_tx
         .send(StreamMessage::Line {
+            reader: CancellationToken::new(),
             relationship,
             line: Ok("{\"event\":\"open\"}".to_owned()),
         })
@@ -828,15 +908,19 @@ async fn budget_failure_keeps_a_long_gate_after_the_stream_goes_idle() {
                 relationship: source,
                 ..
             } => saw_ready = source == relationship,
-            NtfyEvent::Error {
+            NtfyEvent::Blocked {
                 relationship: source,
                 detail,
-                retry_after,
-                ..
+                not_before_unix_ms,
             } => {
-                saw_budget = source == Some(relationship)
+                saw_budget = source.is_none()
                     && detail.contains("budget")
-                    && retry_after.is_some_and(|wait| wait > Duration::from_secs(23 * 60 * 60));
+                    && not_before_unix_ms
+                        > (SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            + 23 * 3_600_000);
             }
             NtfyEvent::PublishFailed {
                 relationship: source,
@@ -908,7 +992,7 @@ async fn pacing_and_original_reason_survive_actor_recreation_and_smaller_idle_de
     let event = events.recv().await.unwrap();
     assert!(matches!(
         event,
-        NtfyEvent::Error { detail, .. } if detail.contains("server Retry-After")
+        NtfyEvent::Blocked { detail, .. } if detail.contains("server Retry-After")
     ));
     second
         .defer_pacing(
@@ -930,7 +1014,7 @@ async fn pacing_and_original_reason_survive_actor_recreation_and_smaller_idle_de
     let event = events.recv().await.unwrap();
     assert!(matches!(
         event,
-        NtfyEvent::Error { detail, .. } if detail.contains("server Retry-After")
+        NtfyEvent::Blocked { detail, .. } if detail.contains("server Retry-After")
     ));
 }
 
@@ -1252,18 +1336,14 @@ async fn multi_topic_pacing_persists_one_aggregate_snapshot() {
     let mut previous = 0usize;
     for bytes in &saves {
         let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        assert_eq!(
-            snapshot["version"], 1,
-            "the pacing snapshot format version must not change"
-        );
+        assert_eq!(snapshot["version"], 2);
         assert!(
             snapshot.get("topics").is_none(),
             "the snapshot stays per host, never per topic"
         );
         assert_eq!(
-            snapshot.as_object().unwrap().len(),
-            4,
-            "version, starts, one not_before and one reason"
+            snapshot["attribution"].as_array().unwrap().len(),
+            previous + 1
         );
         let starts = snapshot["operation_starts_unix_ms"].as_array().unwrap();
         assert!(
@@ -1275,6 +1355,16 @@ async fn multi_topic_pacing_persists_one_aggregate_snapshot() {
         assert!(not_before.is_u64() || not_before.is_null());
     }
     assert_eq!(previous, 3);
+    let mut restored = OperationBudget::new(DEFAULT_OPERATION_BUDGET);
+    transport
+        .restore_pacing(&mut HostGate::default(), &mut restored)
+        .await
+        .unwrap();
+    let usage = restored.usage(PacingClock::now());
+    assert_eq!(usage.used, 3);
+    for id in 1..=3 {
+        assert_eq!(usage.per_relationship[&relationship(id)], 1);
+    }
 }
 
 /// A resolver that answers from a fixed result, so no test touches a network.
@@ -1395,7 +1485,7 @@ async fn a_failed_preflight_resolve_reserves_nothing_and_keeps_the_backoff_flat(
 }
 
 #[tokio::test]
-async fn a_successful_preflight_reserves_durably_and_a_connect_failure_refunds_it() {
+async fn a_refused_address_never_reaches_reservation() {
     let relationship = relationship(1);
     let store = SharedPacingStore::default();
     // The injected resolver answers, and the transport's own address guard then
@@ -1421,23 +1511,12 @@ async fn a_successful_preflight_reserves_durably_and_a_connect_failure_refunds_i
     // host: the reservation is returned, but its gate turn and the escalated
     // backoff stay, so a dead network still cannot spin.
     assert_eq!(reserved_operations(&state), 0);
-    assert!(
-        state.gate.remaining(PacingClock::now()).unwrap() > Duration::from_secs(29),
-        "a reserved operation still takes its turn on the shared gate"
+    assert_eq!(
+        state.gate.remaining(PacingClock::now()).unwrap(),
+        Duration::ZERO
     );
-    let saves = store.saves();
-    assert_eq!(saves.len(), 2, "reserve before HTTP, then the refund");
-    let starts = |bytes: &[u8]| {
-        let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-        snapshot["operation_starts_unix_ms"]
-            .as_array()
-            .unwrap()
-            .len()
-    };
-    assert_eq!(starts(&saves[0]), 1, "persisted before the HTTP attempt");
-    assert_eq!(starts(&saves[1]), 0);
-    assert_eq!(state.scheduler.failures(&relationship), Some(1));
-
+    assert!(store.saves().is_empty());
+    assert_eq!(state.scheduler.failures(&relationship), Some(0));
     let mut refused = false;
     while let Ok(event) = events.try_recv() {
         if let NtfyEvent::Error { detail, .. } = event {
@@ -1451,7 +1530,7 @@ async fn a_successful_preflight_reserves_durably_and_a_connect_failure_refunds_i
 }
 
 #[tokio::test]
-async fn a_failed_preflight_resolve_fails_the_publish_without_reserving_an_operation() {
+async fn a_failed_preflight_resolve_retains_the_publish_without_reserving_an_operation() {
     let relationship = relationship(1);
     let store = SharedPacingStore::default();
     let (mut transport, handle, mut events) = NtfyTransport::channel_with_pacing_store(
@@ -1471,7 +1550,11 @@ async fn a_failed_preflight_resolve_fails_the_publish_without_reserving_an_opera
         .await
         .unwrap();
 
-    assert!(state.pending.is_empty());
+    assert_eq!(state.pending.len(), 1);
+    assert_eq!(state.pending[0].payload.kind(), kind);
+    assert_eq!(state.pending[0].payload.request_id(), request_id);
+    let delay = state.dns_retry.unwrap().remaining(PacingClock::now());
+    assert!(delay > Duration::from_secs(29) && delay <= MIN_HOST_INTERVAL);
     assert_eq!(reserved_operations(&state), 0);
     assert_eq!(
         state.gate.remaining(PacingClock::now()).unwrap(),
@@ -1482,28 +1565,25 @@ async fn a_failed_preflight_resolve_fails_the_publish_without_reserving_an_opera
         "a preflight failure must not write durable pacing state"
     );
 
-    let mut failed = false;
-    while let Ok(event) = events.try_recv() {
-        let NtfyEvent::PublishFailed {
-            relationship: source,
-            kind: event_kind,
-            request_id: event_id,
-            detail,
-        } = event
-        else {
-            continue;
-        };
-        assert_eq!(source, relationship);
-        assert_eq!(event_kind, kind);
-        assert_eq!(event_id, request_id);
-        assert!(detail.contains(GATEWAY_SILENT), "{detail}");
-        failed = true;
-    }
-    assert!(failed, "a preflight failure must surface as PublishFailed");
+    assert!(
+        matches!(events.try_recv().unwrap(), NtfyEvent::Error { detail, .. } if detail.contains(GATEWAY_SILENT))
+    );
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn preflight_is_skipped_without_a_resolver_and_for_an_ip_literal_host() {
+    let config = single_config(relationship(1))
+        .with_resolver(NtfyResolver::new(StubResolver {
+            result: Err("fixed IP must not query DNS".to_owned()),
+        }))
+        .with_resolve_ip(Ipv4Addr::new(1, 1, 1, 1))
+        .unwrap();
+    let (transport, _handle, _events) = NtfyTransport::channel(config, 4).unwrap();
+    transport
+        .preflight_resolve(NtfyOperation::Publish)
+        .await
+        .unwrap();
     let (transport, _handle, _events) =
         NtfyTransport::channel(single_config(relationship(1)), 4).unwrap();
     transport
@@ -1571,13 +1651,13 @@ async fn a_relationship_share_refusal_never_blocks_the_host_or_another_relations
     assert!(last["reason"].is_null(), "nothing host-level is persisted");
     let mut scoped = false;
     while let Ok(event) = events.try_recv() {
-        if let NtfyEvent::Error {
+        if let NtfyEvent::Blocked {
             relationship,
-            retry_after,
+            not_before_unix_ms,
             ..
         } = event
         {
-            scoped = relationship == Some(noisy) && retry_after.is_some();
+            scoped = relationship == Some(noisy) && not_before_unix_ms > 0;
         }
     }
     assert!(

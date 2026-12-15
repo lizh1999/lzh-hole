@@ -476,6 +476,27 @@ impl Daemon {
 
     pub(super) async fn handle_ntfy(&mut self, event: NtfyEvent) {
         match event {
+            NtfyEvent::Blocked {
+                relationship,
+                detail,
+                not_before_unix_ms,
+            } => {
+                log::warning!(
+                    "ntfy {relationship:?}: {detail}; blocked until unix ms {not_before_unix_ms}"
+                );
+                for (id, peer) in &mut self.peers {
+                    if relationship.is_none_or(|rel| rel == *id) {
+                        peer.ntfy.note_block(detail.clone(), not_before_unix_ms);
+                        peer.ntfy.status = peer.ntfy.degraded(detail.clone());
+                    }
+                }
+            }
+            NtfyEvent::StreamDown { relationship } => {
+                if let Some(peer) = self.peers.get_mut(&relationship) {
+                    peer.ntfy.subscribed = false;
+                    peer.ntfy.status = peer.ntfy.degraded("ntfy stream disconnected".to_owned());
+                }
+            }
             NtfyEvent::Subscribed {
                 relationship,
                 cached_replay,
@@ -490,7 +511,10 @@ impl Daemon {
                     budget_note(self.ntfy_handle.as_ref(), relationship)
                 );
                 peer.ntfy.subscribed = true;
-                peer.ntfy.clear_block();
+                if peer.ntfy.waiting() {
+                    peer.ntfy.write_detail("NDJSON subscribed".to_owned());
+                    return;
+                }
                 peer.ntfy.status = ComponentStatus {
                     state: ComponentState::Healthy,
                     detail: Some(format!(
@@ -519,6 +543,7 @@ impl Daemon {
                 kind,
                 request_id,
             } => {
+                let published_ms = self.monotonic_ms();
                 let Some(peer) = self.peers.get_mut(&relationship) else {
                     self.record_drop("unknown_relationship_event", 1);
                     return;
@@ -530,8 +555,14 @@ impl Daemon {
                 );
                 if kind == MessageKind::Request {
                     peer.public.note_request_published(request_id);
+                } else {
+                    peer.public.reply_finished(request_id, Some(published_ms));
                 }
-                peer.ntfy.clear_block();
+                if peer.ntfy.waiting() {
+                    peer.ntfy
+                        .write_detail(format!("ntfy HTTP 200 for {kind:?}"));
+                    return;
+                }
                 let now = now_unix_ms();
                 if peer.ntfy.subscribed {
                     peer.ntfy.status.state = ComponentState::Healthy;
@@ -544,6 +575,7 @@ impl Daemon {
                 ));
             }
             NtfyEvent::PublishFailed {
+                sent_nothing,
                 relationship,
                 kind,
                 request_id,
@@ -564,6 +596,9 @@ impl Daemon {
                 {
                     peer.exchange.cancel_request(request_id);
                     peer.public.request_failed(request_id, now);
+                } else if kind == MessageKind::Reply {
+                    peer.public
+                        .reply_finished(request_id, (!sent_nothing).then_some(now));
                 }
                 log::warning!(
                     "peer {}: ntfy {kind:?} {request_id} discarded without POST success: {detail}",
@@ -611,14 +646,7 @@ impl Daemon {
                     let Some(peer) = self.peers.get_mut(&id) else {
                         continue;
                     };
-                    if let Some(delay) = retry_after {
-                        peer.ntfy.note_retry_after(latest.clone(), delay);
-                    }
-                    let status = peer.ntfy.degraded(latest.clone());
-                    peer.ntfy.status = status;
-                    if operation == NtfyOperation::Subscribe {
-                        peer.ntfy.subscribed = false;
-                    }
+                    peer.ntfy.status = peer.ntfy.degraded(latest.clone());
                 }
             }
         }
@@ -714,20 +742,14 @@ impl Daemon {
         ));
         let action = facts.apply_exchange(peer, &verified, delivery);
 
-        let had_updates = !updates.is_empty();
+        let healthy = facts.peer_is_healthy(peer, wall_unix_ms);
+        peer.public
+            .observe_peer_targets(&verified.validated.targets, monotonic, healthy);
         let tagged = updates
             .into_iter()
             .map(|update| (relationship, update))
             .collect::<Vec<_>>();
         self.apply_tagged_updates(tagged);
-        if had_updates
-            && let Some(peer) = self.peers.get_mut(&relationship)
-            && !peer
-                .engine_snapshot(self.engines.as_ref(), wall_unix_ms)
-                .is_some_and(|snapshot| snapshot.currently_healthy)
-        {
-            peer.public.accelerate_on_peer_update(monotonic);
-        }
 
         match action {
             ExchangeAction::ReplyOnce(request_id) => {
@@ -742,7 +764,12 @@ impl Daemon {
                     peer.ntfy.status = status;
                     return;
                 }
-                let punch_window = self.punch_offer_relationship() == Some(relationship);
+                let punch_window = punch_offer_deadline.is_some_and(|deadline| {
+                    deadline
+                        > wall_unix_ms.saturating_add(
+                            lzh_hole_discovery::transport::MIN_PUNCH_OFFER_REMAINING_MS,
+                        )
+                });
                 let Some(peer) = self.peers.get_mut(&relationship) else {
                     return;
                 };
@@ -750,7 +777,7 @@ impl Daemon {
                     let label = peer.label();
                     peer.ntfy.write_detail(
                         "live request verified; its candidates are used, but no reply is \
-                         published: this relationship replied less than 5 minutes ago"
+                         published: reply pending or paced"
                             .to_owned(),
                     );
                     if let Some(folded) = self.journal.repeated(
@@ -759,8 +786,7 @@ impl Daemon {
                         monotonic,
                     ) {
                         log::info!(
-                            "peer {label}: reply to {request_id} skipped, replied less than 5 \
-                             minutes ago{}",
+                            "peer {label}: reply to {request_id} skipped, reply pending or paced{}",
                             journal::folded_suffix(folded)
                         );
                     }
@@ -794,7 +820,9 @@ impl Daemon {
                     return;
                 };
                 match facts.queue_payload(peer, MessageKind::Reply, request_id) {
-                    Ok(_) => peer.public.reply_queued(facts.monotonic_ms),
+                    Ok(_) => peer
+                        .public
+                        .reply_queued(request_id, facts.monotonic_ms, punch_window),
                     Err(error) => peer.ntfy.write_detail(error),
                 }
             }

@@ -632,7 +632,13 @@ fn exchanges_that_leave_the_path_down_back_off_to_four_hours_until_healthy() {
 fn replies_are_paced_per_relationship_except_inside_a_punch_window() {
     let mut peer = PeerPublic::new();
     assert!(peer.reply_allowed(0, false));
-    peer.reply_queued(0);
+    let id = RequestId::from_bytes([1; 16]);
+    peer.reply_queued(id, 0, false);
+    assert!(!peer.reply_allowed(REPLY_MIN_INTERVAL_MS, true));
+    peer.reply_finished(id, None);
+    assert!(peer.reply_allowed(0, false));
+    peer.reply_queued(id, 0, false);
+    peer.reply_finished(id, Some(0));
     assert!(!peer.reply_allowed(REPLY_MIN_INTERVAL_MS - 1, false));
     assert!(peer.reply_allowed(REPLY_MIN_INTERVAL_MS - 1, true));
     assert!(peer.reply_allowed(REPLY_MIN_INTERVAL_MS, false));
@@ -730,6 +736,48 @@ fn network_switch_reset_clears_a_b_a_blind_spot_and_failure_backoff() {
 }
 
 #[test]
+fn stable_two_way_exchange_preserves_backoff_for_a_day() {
+    let mut peers = [PeerPublic::new(), PeerPublic::new()];
+    let mut posts = [0; 2];
+    let targets = [endpoint(40001), endpoint(40002)];
+    for minute in 0..1440 {
+        for i in 0..2 {
+            let now = minute * 60_000 + i as u64 * 30_000;
+            if !peers[i].request_due(now) {
+                continue;
+            }
+            let id = RequestId::from_bytes([posts[i]; 16]);
+            assert!(peers[i].request_started(id, NOW + 600_000, NOW, now));
+            posts[i] += 1;
+            let other = &mut peers[1 - i];
+            other.observe_peer_targets(&targets, now, false);
+            assert!(other.reply_allowed(now, false));
+            other.reply_queued(id, now, false);
+            other.reply_finished(id, Some(now));
+            posts[1 - i] += 1;
+            peers[i].observe_peer_targets(&[targets[1], targets[0]], now, false);
+            peers[i].request_matched(id, now);
+        }
+    }
+    assert_eq!(posts, [16, 16]);
+}
+
+#[test]
+fn repeated_punch_windows_cannot_reset_every_retry() {
+    let mut peer = PeerPublic::new();
+    let mut urgent = 0;
+    for minute in 0..1440 {
+        let t = minute * 60_000;
+        peer.request_refresh_needed(t, &[], FLAG_PUNCH_OFFER);
+        if peer.take_refresh_reason().is_some() {
+            urgent += 1;
+        }
+        peer.request_refresh_needed(t + 1, &[], 0);
+    }
+    assert_eq!(urgent, 32);
+}
+
+#[test]
 fn cached_peer_update_accelerates_long_unhealthy_refresh_wait() {
     let mut peer = PeerPublic::new();
     let id = RequestId::from_bytes([12; 16]);
@@ -745,6 +793,6 @@ fn cached_peer_update_accelerates_long_unhealthy_refresh_wait() {
     let check_at = t + 10;
     let delay = peer.request_delay_ms(check_at).unwrap();
     assert!(delay >= 180 * 60_000, "got {delay}");
-    peer.accelerate_on_peer_update(check_at);
+    peer.observe_peer_targets(&[endpoint(40001)], check_at, false);
     assert!(peer.request_delay_ms(check_at).unwrap() <= REFRESH_MIN_INTERVAL_MS);
 }

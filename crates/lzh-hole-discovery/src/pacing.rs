@@ -18,7 +18,13 @@ pub const MISSING_RETRY_AFTER_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// Default maximum number of HTTP operations in any rolling 24 hour window.
 pub const DEFAULT_OPERATION_BUDGET: u32 = 128;
 pub(crate) const OPERATION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
-const PACING_SNAPSHOT_VERSION: u32 = 1;
+const PACING_SNAPSHOT_VERSION: u32 = 2;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Attribution {
+    relationship: Option<RelationshipId>,
+    operation: NtfyOperation,
+}
 
 /// Non-secret wall-clock representation used to preserve pacing across process
 /// restarts. Monotonic clocks still drive all waits inside a running process.
@@ -27,6 +33,8 @@ const PACING_SNAPSHOT_VERSION: u32 = 1;
 pub(crate) struct PacingSnapshot {
     pub(crate) version: u32,
     pub(crate) operation_starts_unix_ms: Vec<u64>,
+    #[serde(default)]
+    pub(crate) attribution: Vec<Option<Attribution>>,
     pub(crate) not_before_unix_ms: Option<u64>,
     pub(crate) reason: Option<String>,
 }
@@ -36,13 +44,20 @@ impl PacingSnapshot {
         Self {
             version: PACING_SNAPSHOT_VERSION,
             operation_starts_unix_ms: Vec::new(),
+            attribution: Vec::new(),
             not_before_unix_ms: None,
             reason: None,
         }
     }
 
     pub(crate) fn validate(&self, maximum: u32) -> Result<(), String> {
-        if self.version != PACING_SNAPSHOT_VERSION {
+        if self.version == 1 && !self.attribution.is_empty()
+            || self.version == PACING_SNAPSHOT_VERSION
+                && self.attribution.len() != self.operation_starts_unix_ms.len()
+        {
+            return Err("pacing attribution does not match operation starts".to_owned());
+        }
+        if self.version != 1 && self.version != PACING_SNAPSHOT_VERSION {
             return Err(format!(
                 "unsupported pacing snapshot version {}",
                 self.version
@@ -268,8 +283,7 @@ struct OperationStart {
     /// so short post-reboot uptimes never clamp `Instant::checked_sub` to zero.
     prior_age: Duration,
     wall: SystemTime,
-    /// Attribution exists only in memory. Starts restored from the durable
-    /// snapshot are unattributed and count against the host total alone.
+    /// A v1 start has no attribution and counts against the host total alone.
     relationship: Option<RelationshipId>,
     operation: Option<NtfyOperation>,
 }
@@ -352,11 +366,11 @@ impl OperationBudget {
 
     /// Whether one more operation fits when only `starts` remain.
     ///
-    /// An operation inside the relationship's own reserve needs only room in
+    /// A subscription inside the relationship's own reserve needs only room in
     /// the host total: it can never be blocked by reserves held for others,
     /// which is what keeps two relationships from waiting on each other when
     /// the window is nearly full of unattributed history after a restart.
-    /// Beyond its own reserve, a relationship must leave every other
+    /// For any publish or beyond its own reserve, a relationship must leave every other
     /// relationship's unspent reserve and, for a publish, the unspent
     /// subscription reserve untouched.
     fn admits<'a>(
@@ -375,9 +389,11 @@ impl OperationBudget {
                 .filter(|start| start.relationship == Some(id))
                 .count()
         };
-        if relationship
-            .filter(|id| self.relationships.contains(id))
-            .is_some_and(|id| spent_by(id) < self.relationship_reserve())
+        // Only a subscription can claim its own floor unconditionally.
+        if operation == NtfyOperation::Subscribe
+            && relationship
+                .filter(|id| self.relationships.contains(id))
+                .is_some_and(|id| spent_by(id) < self.relationship_reserve())
         {
             return true;
         }
@@ -484,8 +500,19 @@ impl OperationBudget {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(&mut self, starts_unix_ms: &[u64], now: PacingClock) {
-        for value in starts_unix_ms {
+        self.restore_attributed(starts_unix_ms, &[], now);
+    }
+
+    pub(crate) fn restore_attributed(
+        &mut self,
+        starts_unix_ms: &[u64],
+        attribution: &[Option<Attribution>],
+        now: PacingClock,
+    ) {
+        for (i, value) in starts_unix_ms.iter().enumerate() {
+            let owner = attribution.get(i).and_then(Option::as_ref);
             let started = (UNIX_EPOCH + Duration::from_millis(*value)).min(now.wall);
             let age = now.wall.duration_since(started).unwrap_or(Duration::ZERO);
             if age >= OPERATION_WINDOW {
@@ -496,13 +523,26 @@ impl OperationBudget {
                 anchor: now.mono,
                 prior_age: age,
                 wall: started,
-                relationship: None,
-                operation: None,
+                relationship: owner.and_then(|a| a.relationship),
+                operation: owner.map(|a| a.operation),
             });
         }
         self.starts
             .make_contiguous()
             .sort_by_key(|start| std::cmp::Reverse(start.age(now)));
+    }
+
+    pub(crate) fn attribution(&self, now: PacingClock) -> Vec<Option<Attribution>> {
+        self.starts
+            .iter()
+            .filter(|s| s.age(now) < OPERATION_WINDOW)
+            .map(|s| {
+                s.operation.map(|operation| Attribution {
+                    relationship: s.relationship,
+                    operation,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn starts_unix_ms(&self, now: PacingClock) -> Vec<u64> {
@@ -634,6 +674,25 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_migration_preserves_legacy_history_and_requires_complete_attribution() {
+        let mut snapshot: PacingSnapshot = serde_json::from_str(r#"{"version":1,"operation_starts_unix_ms":[1800000000000],"not_before_unix_ms":null,"reason":null}"#).unwrap();
+        snapshot.validate(128).unwrap();
+        let mut budget = OperationBudget::new(128);
+        let now = test_clock();
+        budget.restore_attributed(
+            &snapshot.operation_starts_unix_ms,
+            &snapshot.attribution,
+            now,
+        );
+        assert_eq!(budget.usage(now).used, 1);
+        snapshot.version = PACING_SNAPSHOT_VERSION;
+        assert!(snapshot.validate(128).is_err());
+        snapshot.attribution = budget.attribution(now);
+        snapshot.validate(128).unwrap();
+        assert!(snapshot.attribution[0].is_none());
+    }
+
+    #[test]
     fn restored_history_never_makes_relationships_wait_on_each_others_reserve() {
         let start = test_clock();
         let (a, b) = (rel(1), rel(2));
@@ -642,6 +701,10 @@ mod tests {
             .map(|i| 1_800_000_000_000 - 3_600_000 + i)
             .collect::<Vec<_>>();
         budget.restore(&history, start);
+        assert!(matches!(
+            budget.reserve(start, Some(b), NtfyOperation::Publish),
+            Err(BudgetRefusal::Share { .. })
+        ));
         // One free operation: either relationship may take it from its own
         // reserve, instead of both waiting for nine more to expire.
         budget
@@ -659,7 +722,7 @@ mod tests {
         let start = test_clock();
         let (a, b) = (rel(1), rel(2));
         let mut budget = OperationBudget::new(128).with_relationships([a, b]);
-        let history = (0..100u64)
+        let history = (0..96u64)
             .map(|i| 1_800_000_000_000 - 3_600_000 + i)
             .collect::<Vec<_>>();
         budget.restore(&history, start);
@@ -670,7 +733,7 @@ mod tests {
         {
             spent += 1;
         }
-        // Its own 8 only: a ninth would need 108 + 1 + 8 (b) + 16 (subscriptions)
+        // Its own 8 only: a ninth would need 104 + 1 + 8 (b) + 16 (subscriptions)
         // to fit in 128.
         assert_eq!(spent, 8);
         for _ in 0..8 {
